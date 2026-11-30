@@ -173,7 +173,12 @@ def main():
                  f"{len(SRC) * W * H * 2} bytes */")
     lines.append("#endif /* AVM_CV710_BMP_H */")
 
-    os.makedirs(os.path.dirname(outfile), exist_ok=True)
+    # Kbuild can pass a bare filename (no directory component), for which
+    # dirname() is "" and makedirs("") fails. Only create a directory when
+    # one was actually specified.
+    out_dir = os.path.dirname(outfile)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(outfile, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {outfile}: {total_runs} runs, "
