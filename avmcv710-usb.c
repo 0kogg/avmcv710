@@ -18,6 +18,7 @@
  *     buffers.  disconnect() additionally unregisters the v4l2 device.
  */
 #include <linux/atomic.h>
+#include <linux/highmem.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 #include <linux/vmalloc.h>
@@ -120,7 +121,12 @@ static void avmcv710_parse_work(struct work_struct *work)
 			words = u->urb->actual_length / 4;
 			if (words > AVMCV710_CHUNK_WORDS)
 				words = AVMCV710_CHUNK_WORDS;
+			if (u->sgt.sgl)
+				invalidate_kernel_vmap_range(u->parse_buf, words * sizeof(u32));
 			avmcv710_parser_feed(dev, (u32 *)u->parse_buf, words);
+			/* The parser may move data to prepend a split marker. */
+			if (u->sgt.sgl)
+				flush_kernel_vmap_range(u->parse_buf, AVMCV710_URB_BUFFER_BYTES);
 		}
 	}
 
@@ -231,6 +237,7 @@ static int avmcv710_init_sg(struct avmcv710_urb *u, unsigned int nents)
 
 		sg_set_page(sg, vmalloc_to_page(u->parse_buf + offset), len, 0);
 	}
+	flush_kernel_vmap_range(u->parse_buf, AVMCV710_URB_BUFFER_BYTES);
 	u->urb->sg = u->sgt.sgl;
 	u->urb->num_sgs = nents;
 	return 0;
