@@ -45,7 +45,7 @@ def parse_header(path):
     txt = path.read_text()
     blob = bytes(int(x, 16)
                  for x in re.findall(r"0x([0-9A-Fa-f]{2})",
-                                     txt.split("avm_boot_blob")[1]))
+                                     txt.split("avmcv710_boot_blob")[1]))
     cmds = re.findall(r"\{\s*(\d+)u?,\s*(\d+)u?,\s*(\d+)u?\s*\}", txt)
     out = []
     for op, ln, off in cmds:

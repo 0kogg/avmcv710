@@ -29,7 +29,7 @@ def arr(vals, per=12):
 def ident(name):
     # Mode names are already [A-Za-z0-9_]; prefix so the identifier cannot
     # start with a digit.
-    return "avm_cvx_" + name
+    return "avmcv710_cvx_" + name
 
 
 def main():
@@ -48,24 +48,24 @@ def main():
     out.append(" * vendor drivers (see ../cv710userspace/tools/cvx8897/README.md).")
     out.append(" * Regenerate with tools/gen_cvx8897.py.")
     out.append(" */")
-    out.append("#ifndef AVM_CVX8897_H")
-    out.append("#define AVM_CVX8897_H")
+    out.append("#ifndef AVMCV710_CVX8897_H")
+    out.append("#define AVMCV710_CVX8897_H")
     out.append("")
     out.append("/* CVX8897 7-bit address on the FX3 I2C bridge (01 18 01 r v). */")
-    out.append("#define AVM_CVX_I2C_ADDR\t0x18")
-    out.append("#define AVM_CVX_REG_COUNT\t%d" % len(order))
+    out.append("#define AVMCV710_CVX_I2C_ADDR\t0x18")
+    out.append("#define AVMCV710_CVX_REG_COUNT\t%d" % len(order))
     out.append("")
     out.append("/* Register write order, identical for every mode. */")
-    out.append("static const u8 avm_cvx_reg_order[AVM_CVX_REG_COUNT] = {")
+    out.append("static const u8 avmcv710_cvx_reg_order[AVMCV710_CVX_REG_COUNT] = {")
     out.append(arr(order))
     out.append("};")
     out.append("")
     for name, vals in modes.items():
-        out.append("static const u8 %s[AVM_CVX_REG_COUNT] = {" % ident(name))
+        out.append("static const u8 %s[AVMCV710_CVX_REG_COUNT] = {" % ident(name))
         out.append(arr(vals))
         out.append("};")
         out.append("")
-    out.append("#endif /* AVM_CVX8897_H */")
+    out.append("#endif /* AVMCV710_CVX8897_H */")
     print("\n".join(out))
 
 

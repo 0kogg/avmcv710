@@ -1,19 +1,11 @@
 #!/usr/bin/env bash
 # fix-driver.sh - one-shot clean reload of the avmcv710 kernel driver.
 #
-# Why this exists: a registered AVMCV710 ALSA capture card pins its module,
-# so a plain `rmmod avmcv710` fails with "Module avmcv710 is in use" even
-# when nothing holds the device open.  The fixed build drops the card pin in
-# disconnect(), so unbinding the USB interface first is enough to unload.
-# The old (pre-fix) build does NOT do that; if it is still what is loaded on
-# this host, the script now tells you the safe escape hatch instead of
-# giving up silently.
+# Unbind the USB interface first to disconnect the capture card and video
+# node. An open capture file can pin the module until the client closes it.
 #
-# The replacement module registers no sound card by default (audio is opt-in,
-# avm_audio=1), so this script is also the way to do a clean reload whenever
-# audio was enabled:
-#   sudo ./fix-driver.sh                    # video-only module (default)
-#   sudo ./fix-driver.sh avm_audio=1        # with the ALSA capture card
+#   sudo ./fix-driver.sh                    # audio enabled by default
+#   sudo ./fix-driver.sh avm_audio=0        # video-only module
 #
 # If the working tree has a build (./avmcv710.ko) whose srcversion differs from
 # the installed module, this script installs the tree build first, so running
@@ -24,34 +16,43 @@ set -u
 
 MOD="avmcv710"
 DRV="/sys/bus/usb/drivers/$MOD"
-EXPECTED_SRC="7EE25C689A8FEE5A866165D"   # 2026-10-17 audio drift telemetry + full HDMI rate adoption
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo ./fix-driver.sh)"; exit 1; }
 
 fail() { echo "FAIL: $*"; exit 1; }
 
-# --- 0. install the working tree's build if it is not what is loaded --------
+# --- 0. install the working tree's build if it differs from the installed one
 # modprobe loads whatever lives under /lib/modules, NOT this directory.  Right
 # after an edit + `make`, the tree has a fresh ./avmcv710.ko while the installed
 # module is still the previous build, so reloading without installing silently
 # brings back the OLD code (the classic "why didn't my fix take" trap).  Detect
 # the mismatch and install the tree build first.
 here="$(cd "$(dirname "$0")" && pwd)"
+built_src=""
 if [ -f "$here/avmcv710.ko" ]; then
-	built_src="$(modinfo "$here/avmcv710.ko" 2>/dev/null | awk '/^srcversion/{print $2}')"
-	inst_src="$(modinfo "$MOD" 2>/dev/null | awk '/^srcversion/{print $2}')"
-	if [ -n "$built_src" ] && [ "$built_src" != "$inst_src" ]; then
-		echo "installed $MOD is ${inst_src:-none}; tree build is $built_src -> installing it"
+	built_src="$(modinfo -F srcversion "$here/avmcv710.ko" 2>/dev/null)"
+	inst_src="$(modinfo -F srcversion "$MOD" 2>/dev/null)"
+	if [ -z "$built_src" ] || [ "$built_src" != "$inst_src" ]; then
+		echo "installed $MOD is ${inst_src:-unknown}; installing tree build ${built_src:-without srcversion}"
 		make -C "$here" KDIR="/lib/modules/$(uname -r)/build" install >/dev/null \
 			|| fail "make install failed"
-		depmod "$(uname -r)"
-		echo "installed fresh build ($built_src)"
+		depmod "$(uname -r)" || fail "depmod failed"
 	else
-		echo "installed $MOD already matches the tree build (${inst_src:-none})"
+		echo "installed $MOD already matches the tree build ($built_src)"
+	fi
+elif [ -f "$here/avmcv710.ko.zst" ]; then
+	built_src="$(modinfo -F srcversion "$here/avmcv710.ko.zst" 2>/dev/null)"
+	module_dir="/lib/modules/$(uname -r)/updates"
+	if [ ! -f "$module_dir/avmcv710.ko.zst" ] || [ "$here/avmcv710.ko.zst" -nt "$module_dir/avmcv710.ko.zst" ]; then
+		echo "installing $here/avmcv710.ko.zst to $module_dir..."
+		install -D -m 0644 "$here/avmcv710.ko.zst" "$module_dir/avmcv710.ko.zst" \
+			|| fail "module install failed"
+		depmod "$(uname -r)" || fail "depmod failed"
 	fi
 else
-	echo "note: no ./avmcv710.ko in $here; reloading the installed module as-is"
+	echo "note: no module build in $here; reloading the installed module as-is"
 fi
+expected_src="${built_src:-$(modinfo -F srcversion "$MOD" 2>/dev/null)}"
 
 # --- 1. close OBS first, unconditionally ---------------------------------
 # OBS retries its capture source, so it can grab /dev/video0 in the gap
@@ -74,18 +75,15 @@ for i in /sys/bus/usb/devices/*/*:1.0; do
 done
 [ -n "$intf" ] && echo "found interface $intf bound to $MOD" || echo "note: no interface is bound to $MOD today"
 
-# --- 3. unbind -> disconnect drops the ALSA card pin (fixed build) ---------
+# --- 3. unbind the USB interface -------------------------------------------
 if [ -n "$intf" ] && [ -w "$DRV/unbind" ]; then
-	echo "unbinding $intf (disconnect frees the AVMCV710 sound card)..."
+	echo "unbinding $intf (disconnects video and ALSA capture)..."
 	echo "$intf" > "$DRV/unbind" || fail "unbind of $intf failed"
 	sleep 2
 fi
 
 # --- 4. unload the old module ----------------------------------------------
-# With the fixed build the pin is gone as soon as disconnect runs; with the
-# old build a stray ref can linger invisibly (no open fds, no card node) and
-# plain rmmod keeps failing.  Show the refcount each try so the drift is
-# visible, and if it is stuck, hand the user the deliberate force-unload.
+# Allow clients time to close any capture files after disconnect.
 echo "unloading $MOD..."
 ref_prev=""
 for n in $(seq 1 20); do
@@ -99,45 +97,38 @@ done
 
 if lsmod | grep -q "^$MOD "; then
 	ref="$(cat /sys/module/$MOD/refcnt 2>/dev/null || echo '?')"
-	echo "---"
-	echo "rmmod still fails: module avmcv710 is loaded with refcnt=$ref."
-	echo "Video node and sound card are already gone; the remaining ref is"
-	echo "an internal leak of the OLD loaded build.  Verify nothing holds the"
-	echo "device, then force-unload DELIBERATELY and load the fixed build:"
-	echo
-	echo "  sudo rmmod -f avmcv710 && sudo modprobe avmcv710 $*"
-	echo
-	echo "Do NOT force-unload while OBS/PipeWire are running or while a"
-	echo "capture is in progress."
-	exit 1
+	fail "rmmod still fails (refcnt=$ref). Close clients holding capture files and retry."
 fi
 
-# --- 5. load the freshly installed module (audio off unless asked) ---------
-kver="$(uname -r)"
-if [ -f "./avmcv710.ko.zst" ]; then
-	if [ ! -f "/lib/modules/$kver/updates/avmcv710.ko.zst" ] || [ "./avmcv710.ko.zst" -nt "/lib/modules/$kver/updates/avmcv710.ko.zst" ]; then
-		echo "installing ./avmcv710.ko.zst to /lib/modules/$kver/updates/..."
-		mkdir -p "/lib/modules/$kver/updates"
-		cp -f "./avmcv710.ko.zst" "/lib/modules/$kver/updates/"
-		depmod "$kver"
-	fi
-fi
-
+# --- 5. load the module (audio enabled by default) -------------------------
 echo "loading $MOD $* ..."
 modprobe "$MOD" "$@" || fail "modprobe $MOD $* failed"
 sleep 1
 
 # --- 6. verify ---------------------------------------------------------------
 echo "--- verification ---"
-if cat /proc/asound/cards | grep -q AVMCV710; then
-	echo "WARN: AVMCV710 sound card still registered!"
+params="/sys/module/$MOD/parameters"
+audio_enabled="$(cat "$params/avm_audio" 2>/dev/null)"
+audio_id="$(cat "$params/avm_audio_id" 2>/dev/null)"
+audio_id="${audio_id:-AVMCV710}"
+if grep -Fxq -- "$audio_id" /proc/asound/card[0-9]*/id 2>/dev/null; then
+	case "$audio_enabled" in
+		N) echo "WARN: $audio_id sound card registered with audio disabled" ;;
+		*) echo "OK: $audio_id sound card registered" ;;
+	esac
 else
-	echo "OK: no AVMCV710 sound card registered"
+	case "$audio_enabled" in
+		Y) echo "WARN: $audio_id sound card missing with audio enabled" ;;
+		N) echo "OK: audio disabled, no $audio_id sound card registered" ;;
+		*) echo "WARN: unable to verify audio registration" ;;
+	esac
 fi
 [ -e /dev/video0 ] && echo "OK: /dev/video0 present" || echo "WARN: /dev/video0 missing"
-src="$(cat "/sys/module/$MOD/srcversion" 2>/dev/null || modinfo "$MOD" 2>/dev/null | grep -m1 '^srcversion' | awk '{print $2}')"
-echo "module srcversion: ${src:-n/a} (expected $EXPECTED_SRC)"
-[ "$src" = "$EXPECTED_SRC" ] || echo "WARN: loaded module is not the fixed build"
+src="$(cat "/sys/module/$MOD/srcversion" 2>/dev/null)"
+echo "module srcversion: ${src:-n/a} (expected ${expected_src:-n/a})"
+if [ -n "$src" ] && [ -n "$expected_src" ] && [ "$src" != "$expected_src" ]; then
+	echo "WARN: loaded module srcversion differs from the expected build"
+fi
 lsmod | grep "^$MOD "
 echo "--- recent avmcv710 log lines:"
 journalctl -k -b --no-pager 2>/dev/null | grep -E "avmcv710" | tail -3

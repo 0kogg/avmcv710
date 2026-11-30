@@ -1,0 +1,6 @@
+AVERMEDIA CV710 VIDEO AND AUDIO CAPTURE DRIVER
+M:	merkalev <merkalev@users.noreply.github.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/avmcv710/
+F:	Documentation/admin-guide/media/avmcv710.rst
