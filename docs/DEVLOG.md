@@ -1283,3 +1283,9 @@ request still covers the original FX3 DMA chunk size.
 
 Hardware acceptance: check sustained capture, repeated STREAMOFF/ON and
 unplug while streaming on a USB 3 host.
+
+### 2026-11-30 — watchdog teardown and status snapshots
+
+Final video-device release defensively cancels the watchdog. The
+status worker explicitly snapshots the overlay state and tick counter
+and discards an unused receiver-lock local.

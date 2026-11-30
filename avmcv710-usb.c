@@ -77,6 +77,7 @@ void avmcv710_return_buffers(struct avmcv710_device *dev, enum vb2_buffer_state 
  */
 void avmcv710_usb_release(struct avmcv710_device *dev)
 {
+	cancel_delayed_work_sync(&dev->watch_work);
 	avmcv710_status_fini(dev);
 	avmcv710_cvx8897_fini(dev);
 	destroy_workqueue(dev->wq);

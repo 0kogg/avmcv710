@@ -115,7 +115,7 @@ static void avmcv710_poll_signal(struct avmcv710_device *dev)
 	u8 io_lock = 0, io_flags = 0;
 	u8 wb[2] = { 0, 0 }, hb[2] = { 0, 0 };
 	u8 cs = 0, aud_pll = 0, aud_pkt = 0, io_presence = 0;
-	bool lock_change, prev_locked, rate_change, rate_valid = false;
+	bool lock_change, rate_change, rate_valid = false;
 	u32 prev_rate;
 	unsigned long flags;
 
@@ -162,7 +162,6 @@ static void avmcv710_poll_signal(struct avmcv710_device *dev)
 	sig.poll_failures = 0;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	prev_locked = dev->sig.tmds_locked;
 	prev_rate = dev->sig.audio_rate;
 	lock_change = !dev->sig.valid || (dev->sig.tmds_locked != sig.tmds_locked);
 	rate_change = prev_rate != sig.audio_rate;
@@ -247,8 +246,9 @@ static void avmcv710_splash_tick(struct avmcv710_device *dev)
 {
 	struct avmcv710_parser *p = &dev->parser;
 	struct avmcv710_signal sig;
-	enum avmcv710_splash kind;
+	enum avmcv710_splash kind, previous = READ_ONCE(dev->splash);
 	u32 live_w, live_h, target_w, target_h;
+	u32 splash_words;
 	unsigned long flags;
 	ktime_t idle;
 
@@ -289,7 +289,7 @@ static void avmcv710_splash_tick(struct avmcv710_device *dev)
 		/* Signal is locked and geometry matches: check stream liveness */
 		idle = ktime_sub(ktime_get(), READ_ONCE(p->last_real_kt));
 		if (ktime_to_ms(idle) < AVMCV710_SPLASH_IDLE_MS) {
-			if (dev->splash != AVMCV710_SPLASH_NONE) {
+			if (previous != AVMCV710_SPLASH_NONE) {
 				dev_info(&dev->udev->dev,
 					 "video resumed; overlay cleared\n");
 				dev->splash = AVMCV710_SPLASH_NONE;
@@ -301,11 +301,12 @@ static void avmcv710_splash_tick(struct avmcv710_device *dev)
 		kind = AVMCV710_SPLASH_NO_SIGNAL;
 	}
 
-	if (kind != dev->splash || target_w != dev->splash_w || target_h != dev->splash_h) {
+	if (kind != previous || target_w != READ_ONCE(dev->splash_w) ||
+	    target_h != READ_ONCE(dev->splash_h)) {
 		if (!avmcv710_splash_compose(dev, kind, target_w, target_h))
 			return;
 	}
-	if (kind != dev->splash) {
+	if (kind != previous) {
 		dev_info(&dev->udev->dev, "no video: showing %s overlay %ux%u\n",
 			 kind == AVMCV710_SPLASH_NO_SIGNAL ? "no-signal"
 						      : "out-of-range",
@@ -313,8 +314,9 @@ static void avmcv710_splash_tick(struct avmcv710_device *dev)
 		dev->splash = kind;
 	}
 
-	if (dev->splash_frame && dev->splash_words)
-		avmcv710_deliver_frame(dev, dev->splash_frame, dev->splash_words,
+	splash_words = READ_ONCE(dev->splash_words);
+	if (splash_words)
+		avmcv710_deliver_frame(dev, dev->splash_frame, splash_words,
 				       target_w, target_h, V4L2_FIELD_NONE);
 }
 
@@ -323,7 +325,7 @@ static void avmcv710_status_work_fn(struct work_struct *work)
 	struct avmcv710_device *dev = container_of(work, struct avmcv710_device,
 					      status_work.work);
 	unsigned long flags;
-	u32 failures, poll_every;
+	u32 failures, poll_every, tick;
 
 	if (!READ_ONCE(dev->streaming))
 		return;
@@ -338,16 +340,17 @@ static void avmcv710_status_work_fn(struct work_struct *work)
 	 */
 	poll_every = (failures >= 3) ? (AVMCV710_POLL_EVERY * 3) : AVMCV710_POLL_EVERY;
 
-	if ((dev->status_tick % poll_every) == 0) {
+	tick = READ_ONCE(dev->status_tick);
+	if ((tick % poll_every) == 0) {
 		avmcv710_poll_signal(dev);
 		if (!avmcv710_cvx8897_enabled() && READ_ONCE(dev->cvx_needs_restore))
 			avmcv710_cvx8897_kick(dev);
 	}
 
-	if ((dev->status_tick % AVMCV710_SPLASH_EVERY) == 0)
+	if ((tick % AVMCV710_SPLASH_EVERY) == 0)
 		avmcv710_splash_tick(dev);
 
-	dev->status_tick++;
+	WRITE_ONCE(dev->status_tick, tick + 1);
 
 	if (READ_ONCE(dev->streaming))
 		queue_delayed_work(system_dfl_wq, &dev->status_work,
