@@ -17,7 +17,7 @@
  * FX3 EP1 bridge (avmcv710_i2c_read_block / avmcv710_i2c_write).  Mirrors
  * UsbStream::cvx8897SetModeImpl / pca9539SetGpio / cvx8897SetAllOutputModeBits.
  */
-#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
 
@@ -82,6 +82,13 @@ static int avmcv710_cvx_set_all_output_mode_bits(struct avmcv710_device *dev, bo
 	return avmcv710_i2c_write(dev, AVMCV710_CVX_I2C_ADDR, AVMCV710_CVX_REG_OUT_MODE1, v);
 }
 
+/* Returns true if streaming stopped before the reset delay elapsed. */
+static bool avmcv710_cvx_reset_aborted(struct avmcv710_device *dev)
+{
+	return wait_event_timeout(dev->cvx_wait, !READ_ONCE(dev->streaming),
+				  msecs_to_jiffies(AVMCV710_CVX_RESET_DELAY_MS));
+}
+
 /*
  * Vendor CVX8897::SetMode(2) (converted output) / SetMode(1) (native
  * passthrough): reset pulse, SetAllOutputMode(converted ? 0 : 1), then drive
@@ -94,24 +101,18 @@ int avmcv710_cvx8897_set_mode(struct avmcv710_device *dev, bool converted)
 
 	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true))
 		return -EIO;
-	msleep(AVMCV710_CVX_RESET_DELAY_MS);
-	if (!READ_ONCE(dev->streaming))
+	if (avmcv710_cvx_reset_aborted(dev))
 		return -ECANCELED;
 	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, false))
 		return -EIO;
-	msleep(AVMCV710_CVX_RESET_DELAY_MS);
-	if (!READ_ONCE(dev->streaming)) {
-		/* Never leave the converter held in reset on cancellation.
-		 * The pin is active low and a later native-mode request may
-		 * skip hardware restoration when cvx_prog_half is false.
-		 */
+	if (avmcv710_cvx_reset_aborted(dev)) {
+		/* Release the active-low reset before pipeline teardown. */
 		(void)avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true);
 		return -ECANCELED;
 	}
 	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true))
 		return -EIO;
-	msleep(AVMCV710_CVX_RESET_DELAY_MS);
-	if (!READ_ONCE(dev->streaming))
+	if (avmcv710_cvx_reset_aborted(dev))
 		return -ECANCELED;
 
 	ret = avmcv710_cvx_set_all_output_mode_bits(dev, !converted);
@@ -201,7 +202,7 @@ MODULE_PARM_DESC(cvx8897,
 
 bool avmcv710_cvx8897_enabled(void)
 {
-	return cvx8897 != 0;
+	return READ_ONCE(cvx8897) != 0;
 }
 
 static void avmcv710_cvx_work(struct work_struct *work)
@@ -212,9 +213,9 @@ static void avmcv710_cvx_work(struct work_struct *work)
 	u32 w, h, in_fps, req, serial;
 	bool interlaced, want_half, rgb = false;
 	unsigned long flags;
-	int ret, failures;
+	int ret;
 
-	if (!cvx8897 || !READ_ONCE(dev->streaming))
+	if (!READ_ONCE(dev->streaming))
 		return;
 
 	w = READ_ONCE(p->active_w);
@@ -224,18 +225,14 @@ static void avmcv710_cvx_work(struct work_struct *work)
 	serial = READ_ONCE(p->mode_serial);
 	req = READ_ONCE(dev->cvx_req_fps);
 
-	/* Need a locked geometry. */
-	if (!w || !h)
-		return;
-	if (!in_fps)
-		in_fps = 60;	/* default nominal rate until measured */
-
 	/*
 	 * While halving, measured_fps is the delivered rate; recover the input
 	 * rate for the decision (and for re-selection after a mode switch that
 	 * happens while converted).
 	 */
-	if (dev->cvx_prog_half)
+	if (!in_fps)
+		in_fps = 60;	/* default nominal rate until measured */
+	else if (dev->cvx_prog_half)
 		in_fps *= 2;
 
 	/*
@@ -243,7 +240,8 @@ static void avmcv710_cvx_work(struct work_struct *work)
 	 * the input rate.  Asking for the input rate itself - or anything
 	 * else, or nothing - means native passthrough.
 	 */
-	want_half = req && req != in_fps &&
+	want_half = avmcv710_cvx8897_enabled() && w && h &&
+		    req && req != in_fps &&
 		    req * 2 >= in_fps - in_fps / 8 &&
 		    req * 2 <= in_fps + in_fps / 8;
 
@@ -267,6 +265,9 @@ static void avmcv710_cvx_work(struct work_struct *work)
 			return;		/* already programmed for this input */
 		dev_info(&dev->udev->dev, "cvx8897: halving %ux%u@%u\n",
 			 w, h, in_fps);
+		/* Even SetMode can leave the hardware partly configured. */
+		WRITE_ONCE(dev->cvx_needs_restore, true);
+		WRITE_ONCE(dev->cvx_prog_half, false);
 		ret = avmcv710_cvx8897_set_mode(dev, true);
 		if (ret) {
 			dev_warn_ratelimited(&dev->udev->dev,
@@ -274,34 +275,29 @@ static void avmcv710_cvx_work(struct work_struct *work)
 					ret);
 			return;
 		}
-		failures = avmcv710_cvx8897_apply(dev, table);
-		if (failures) {
-			/* A partially uploaded table is not a successfully
-			 * programmed mode; keep the cache unknown so the next
-			 * work tick retries restoration/programming.
-			 */
-			dev->cvx_prog_half = false;
+		ret = avmcv710_cvx8897_apply(dev, table);
+		if (ret < 0) {
+			dev_dbg(&dev->udev->dev, "cvx8897: upload aborted: %d\n", ret);
+		} else if (ret) {
 			dev_warn_ratelimited(&dev->udev->dev,
-					"cvx8897: %d/%u writes failed\n",
-					failures, AVMCV710_CVX_REG_COUNT);
+					     "cvx8897: %d/%u writes failed\n",
+					     ret, AVMCV710_CVX_REG_COUNT);
 		} else {
-			dev->cvx_prog_half = true;
 			dev->cvx_prog_serial = serial;
+			WRITE_ONCE(dev->cvx_prog_half, true);
 		}
 		return;
 	}
 
-	/* Native passthrough.  The bootstrap leaves the converter native, so
-	 * there is nothing to do unless a previous stream selected half.
-	 */
-	if (!dev->cvx_prog_half)
+	/* Restore even if conversion was disabled or programming failed. */
+	if (!dev->cvx_needs_restore)
 		return;
 	dev_info(&dev->udev->dev, "cvx8897: restoring native %ux%u@%u\n",
 		 w, h, in_fps);
+	WRITE_ONCE(dev->cvx_prog_half, false);
 	ret = avmcv710_cvx8897_set_mode(dev, false);
 	if (!ret) {
-		dev->cvx_prog_half = false;
-		dev->cvx_prog_serial = serial;
+		WRITE_ONCE(dev->cvx_needs_restore, false);
 	} else {
 		dev_warn_ratelimited(&dev->udev->dev,
 				"cvx8897: SetMode(native) failed: %d\n", ret);
@@ -313,6 +309,13 @@ void avmcv710_cvx8897_kick(struct avmcv710_device *dev)
 	if (!dev->cvx_wq)
 		return;
 	queue_work(dev->cvx_wq, &dev->cvx_work);
+}
+
+void avmcv710_cvx8897_stop(struct avmcv710_device *dev)
+{
+	/* Streaming is already false. Wake the worker before draining it. */
+	wake_up(&dev->cvx_wait);
+	cancel_work_sync(&dev->cvx_work);
 }
 
 void avmcv710_cvx8897_request_fps(struct avmcv710_device *dev, u32 fps)
@@ -328,6 +331,7 @@ int avmcv710_cvx8897_init(struct avmcv710_device *dev)
 	dev->cvx_wq = alloc_ordered_workqueue("avmcv710-cvx", 0);
 	if (!dev->cvx_wq)
 		return -ENOMEM;
+	init_waitqueue_head(&dev->cvx_wait);
 	INIT_WORK(&dev->cvx_work, avmcv710_cvx_work);
 	return 0;
 }

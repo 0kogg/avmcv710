@@ -338,8 +338,11 @@ static void avmcv710_status_work_fn(struct work_struct *work)
 	 */
 	poll_every = (failures >= 3) ? (AVMCV710_POLL_EVERY * 3) : AVMCV710_POLL_EVERY;
 
-	if ((dev->status_tick % poll_every) == 0)
+	if ((dev->status_tick % poll_every) == 0) {
 		avmcv710_poll_signal(dev);
+		if (!avmcv710_cvx8897_enabled() && READ_ONCE(dev->cvx_needs_restore))
+			avmcv710_cvx8897_kick(dev);
+	}
 
 	if ((dev->status_tick % AVMCV710_SPLASH_EVERY) == 0)
 		avmcv710_splash_tick(dev);

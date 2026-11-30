@@ -492,7 +492,8 @@ static void avmcv710_usb_disconnect(struct usb_interface *intf)
 	WRITE_ONCE(dev->streaming, false);
 	mutex_unlock(&dev->stream_lock);
 
-	/* Stop the receiver telemetry poll before tearing down URBs */
+	/* Drain the converter and receiver before parking the FPGA. */
+	avmcv710_cvx8897_stop(dev);
 	avmcv710_status_stop(dev);
 
 	/*
@@ -515,7 +516,6 @@ static void avmcv710_usb_disconnect(struct usb_interface *intf)
 	flush_workqueue(dev->wq);
 	/* Catch any URB the parser re-submitted during the first kill. */
 	usb_kill_anchored_urbs(&dev->urb_anchor);
-	cancel_work_sync(&dev->cvx_work);
 
 	/*
 	 * Drop the ALSA module pin now, not from the vdev release callback:

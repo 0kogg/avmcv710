@@ -581,6 +581,7 @@ err:
 		ret, i);
 	/* Symmetric with stop_streaming: no URBs may outlive this fail. */
 	WRITE_ONCE(dev->streaming, false);
+	avmcv710_cvx8897_stop(dev);
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	flush_workqueue(dev->wq);
 	/* A worker that had already passed its resubmit check can anchor a
@@ -638,7 +639,7 @@ void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video)
 	 * EP1 I2C transaction before we park the FPGA below.
 	 */
 	avmcv710_status_stop(dev);
-	cancel_work_sync(&dev->cvx_work);
+	avmcv710_cvx8897_stop(dev);
 
 	/*
 	 * Park the FPGA (stop it producing frames) and reset the FX3 DMA

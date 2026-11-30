@@ -1242,3 +1242,20 @@ a V4L2 event subscriber. Check TRY_FMT, frame interval enumeration and
 buffer field metadata, and verify recovery after releasing/replacing
 buffers without closing the device. Check that the older queue shows the
 out-of-range card through a geometry change and resumes without shear.
+
+### 2026-11-30 — CVX8897 abort and runtime disable
+
+A cancelled register upload reports its errno and retains the need to
+restore the hardware. A partial reset or upload also invalidates the
+complete half-rate cache. Native restoration remains eligible when
+`cvx8897=0`; the receiver poll schedules it during active capture even
+if the parser stops measuring cadence. Pipeline teardown wakes the
+converter out of its one-second reset waits before draining it and
+parking the FPGA. The wait for any in-flight EP1 transaction remains
+serialized with pipeline teardown.
+
+Hardware acceptance: request 30 fps from a 60p source, disable the
+parameter during capture and verify restoration. Stop during a reset
+delay and during a table upload, then restart and check that the
+converter can restore or reprogram without waiting out the reset delays
+during STREAMOFF.

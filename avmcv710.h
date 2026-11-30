@@ -29,6 +29,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/usb.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
@@ -291,8 +292,10 @@ struct avmcv710_device {
 	 */
 	struct workqueue_struct *cvx_wq;
 	struct work_struct cvx_work;
+	wait_queue_head_t cvx_wait;	/* wake reset delay on pipeline stop */
 	u32 cvx_req_fps;	/* consumer-requested rate (0 = none) */
-	bool cvx_prog_half;	/* converter currently set to half rate */
+	bool cvx_prog_half;	/* complete half-rate programming */
+	bool cvx_needs_restore;	/* converted path selected or partly programmed */
 	u32 cvx_prog_serial;	/* parser mode_serial when last programmed */
 
 	/* STREAMON watchdog (avmcv710-usb.c): a streaming pipe that stops
@@ -327,6 +330,7 @@ int avmcv710_cvx8897_set_mode(struct avmcv710_device *dev, bool converted);
 int avmcv710_cvx8897_init(struct avmcv710_device *dev);
 void avmcv710_cvx8897_fini(struct avmcv710_device *dev);
 void avmcv710_cvx8897_kick(struct avmcv710_device *dev);
+void avmcv710_cvx8897_stop(struct avmcv710_device *dev);
 void avmcv710_cvx8897_request_fps(struct avmcv710_device *dev, u32 fps);
 bool avmcv710_cvx8897_enabled(void);
 
