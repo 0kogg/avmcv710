@@ -20,6 +20,7 @@
 #include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <media/videobuf2-v4l2.h>
 
@@ -38,6 +39,9 @@
  * the userspace driver's recovery, so allow a few attempts.
  */
 #define AVMCV710_BOOT_ATTEMPTS	3
+
+/* Three extra words let the parser reassemble a split marker in place. */
+#define AVMCV710_URB_BUFFER_BYTES (AVMCV710_CHUNK_BYTES + 3 * sizeof(u32))
 
 static void avmcv710_free_urbs(struct avmcv710_device *dev);
 static void avmcv710_watchdog(struct work_struct *work);
@@ -202,49 +206,81 @@ static void avmcv710_urb_complete(struct urb *urb)
 /* ------------------------------------------------------------------ */
 /* probe / disconnect                                                  */
 
+static int avmcv710_init_sg(struct avmcv710_urb *u, unsigned int nents)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	int ret;
+
+	u->parse_buf = vmalloc(AVMCV710_URB_BUFFER_BYTES);
+	if (!u->parse_buf)
+		return -ENOMEM;
+
+	ret = sg_alloc_table(&u->sgt, nents, GFP_KERNEL);
+	if (ret) {
+		vfree(u->parse_buf);
+		u->parse_buf = NULL;
+		return ret;
+	}
+
+	for_each_sg(u->sgt.sgl, sg, nents, i) {
+		unsigned int offset = i * PAGE_SIZE;
+		unsigned int len = min_t(unsigned int, PAGE_SIZE,
+					 AVMCV710_CHUNK_BYTES - offset);
+
+		sg_set_page(sg, vmalloc_to_page(u->parse_buf + offset), len, 0);
+	}
+	u->urb->sg = u->sgt.sgl;
+	u->urb->num_sgs = nents;
+	return 0;
+}
+
 static int avmcv710_init_urbs(struct avmcv710_device *dev)
 {
-	int i;
+	unsigned int pipe = usb_rcvbulkpipe(dev->udev, AVMCV710_EP_VIDEO_IN);
+	unsigned int nents = DIV_ROUND_UP(AVMCV710_CHUNK_BYTES, PAGE_SIZE);
+	unsigned int maxpacket = usb_maxpacket(dev->udev, pipe);
+	bool use_sg = dev->udev->bus->sg_tablesize >= nents &&
+		      (usb_device_no_sg_constraint(dev->udev) ||
+		       (maxpacket && PAGE_SIZE % maxpacket == 0));
+	int i, ret = -ENOMEM;
 
 	for (i = 0; i < AVMCV710_NUM_URBS; i++) {
 		struct avmcv710_urb *u = &dev->urbs[i];
 
 		u->dev = dev;
 		INIT_LIST_HEAD(&u->done);
-		/* 3 words of headroom for CV-01 marker re-merge in the parser */
-		u->parse_buf = kmalloc(AVMCV710_CHUNK_BYTES + 3 * sizeof(u32),
-				       GFP_KERNEL);
-		if (!u->parse_buf)
-			goto fail;
-		u->transfer = u->parse_buf;
-
 		u->urb = usb_alloc_urb(0, GFP_KERNEL);
-		if (!u->urb)
+		if (!u->urb) {
+			ret = -ENOMEM;
 			goto fail;
+		}
 
-		usb_fill_bulk_urb(u->urb, dev->udev,
-				  usb_rcvbulkpipe(dev->udev, AVMCV710_EP_VIDEO_IN),
-				  u->transfer, AVMCV710_CHUNK_BYTES,
+		if (use_sg) {
+			/* DMA maps the page list while the parser uses the
+			 * contiguous virtual view of the same data.
+			 */
+			ret = avmcv710_init_sg(u, nents);
+			if (ret)
+				goto fail;
+		} else {
+			u->parse_buf = usb_alloc_coherent(dev->udev,
+						AVMCV710_URB_BUFFER_BYTES, GFP_KERNEL,
+						&u->urb->transfer_dma);
+			if (!u->parse_buf)
+				goto fail;
+			u->urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+		}
+
+		usb_fill_bulk_urb(u->urb, dev->udev, pipe,
+				  use_sg ? NULL : u->parse_buf, AVMCV710_CHUNK_BYTES,
 				  avmcv710_urb_complete, u);
 	}
 	return 0;
 
 fail:
-	/* Free index i itself too: the loop below starts at i, so the
-	 * entry whose kmalloc/usb_alloc_urb failed (parse_buf allocated,
-	 * urb NULL, or both) is reclaimed instead of leaking its 2 MB
-	 * parse_buf on the heap forever.
-	 */
-	for (; i >= 0; i--) {
-		struct avmcv710_urb *u = &dev->urbs[i];
-
-		usb_free_urb(u->urb);
-		u->urb = NULL;
-		kfree(u->parse_buf);
-		u->parse_buf = NULL;
-		u->transfer = NULL;
-	}
-	return -ENOMEM;
+	avmcv710_free_urbs(dev);
+	return ret;
 }
 
 static void avmcv710_free_urbs(struct avmcv710_device *dev)
@@ -254,11 +290,14 @@ static void avmcv710_free_urbs(struct avmcv710_device *dev)
 	for (i = 0; i < AVMCV710_NUM_URBS; i++) {
 		struct avmcv710_urb *u = &dev->urbs[i];
 
+		if (u->sgt.sgl) {
+			sg_free_table(&u->sgt);
+			vfree(u->parse_buf);
+		} else if (u->parse_buf) {
+			usb_free_coherent(dev->udev, AVMCV710_URB_BUFFER_BYTES,
+					  u->parse_buf, u->urb->transfer_dma);
+		}
 		usb_free_urb(u->urb);
-		u->urb = NULL;
-		kfree(u->parse_buf);
-		u->parse_buf = NULL;
-		u->transfer = NULL;
 	}
 }
 

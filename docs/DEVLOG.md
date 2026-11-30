@@ -1271,3 +1271,15 @@ buffer release.
 Hardware acceptance: start standalone ALSA and combined video/audio
 capture, stop and immediately restart, and exercise pause/resume and
 unplug with the PCM open.
+
+### 2026-11-30 — USB transfer allocation
+
+On USB hosts that support the required scatter/gather list, each bulk
+URB maps ordinary pages under one contiguous parser view. The final
+three words of headroom remain CPU-only. The fallback for host
+controllers with limited scatter/gather uses USB coherent DMA memory.
+Both paths share probe-failure and final teardown cleanup. Each bulk
+request still covers the original FX3 DMA chunk size.
+
+Hardware acceptance: check sustained capture, repeated STREAMOFF/ON and
+unplug while streaming on a USB 3 host.

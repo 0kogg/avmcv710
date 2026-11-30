@@ -26,6 +26,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
+#include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/usb.h>
@@ -124,8 +125,8 @@ struct avmcv710_mode {
 struct avmcv710_urb {
 	struct avmcv710_device *dev;	/* owning device */
 	struct urb *urb;
-	u8 *transfer;		/* URB DMA target (AVMCV710_CHUNK_BYTES) */
-	u8 *parse_buf;		/* headroom buffer passed to the parser */
+	u8 *parse_buf;		/* contiguous CPU view with parser headroom */
+	struct sg_table sgt;	/* DMA pages on hosts that support scatter/gather */
 	struct list_head done;	/* chained in dev->drain_list */
 	bool err;		/* completion carried a nonzero status */
 	unsigned int errors;	/* consecutive completion errors */
