@@ -121,32 +121,41 @@ static u32 avm_last_audio_rate(struct avm_device *dev)
  * ISSUES.md section 12).
  *
  * Layout per CEA-861 / Linux hdmi_audio_infoframe_unpack: the InfoFrame
- * header sits at 0xE3 (type 0x84 = Audio, version 1, length 0x0A) and payload
- * byte 1 at 0x1D carries the sample-frequency code in bits 6:2 (1..7 = 32k,
- * 44.1k, 48k, 88.2k, 96k, 176.4k, 192k; 0 = refer to the stream header).
- * The FPGA forwards the HDMI audio clock untouched and the capture PCM
- * supports all seven rates.  Any failure keeps the last known-good rate.
+ * header sits at 0xE3 (type 0x84 = Audio, version 1, length 0x0A).  The
+ * ADV7604 register window at 0x1C starts with the InfoFrame checksum;
+ * payload DB1 (channels/coding type) is at 0x1D and DB2 at 0x1E.  Linux's
+ * hdmi_audio_infoframe_unpack() takes the sample-frequency code from
+ * payload byte 1 bits 4:2, i.e. register 0x1E.  The previous code decoded
+ * 0x1D (channel count) instead, pinning ALSA to an invented rate.
+ * Codes 1..7 are 32k/44.1k/48k/88.2k/96k/176.4k/192k; 0 means
+ * "refer to stream header".  Any failure keeps the last known-good rate.
  */
-static u32 avm_poll_audio_rate(struct avm_device *dev, bool ready, u8 presence)
+static u32 avm_poll_audio_rate(struct avm_device *dev, bool ready, u8 presence,
+			       bool *valid)
 {
 	static const u32 aif_rate[8] = {
 		0, 32000, 44100, 48000, 88200, 96000, 176400, 192000
 	};
-	u8 head[3], pb[2];
+	u8 head[3], pb[3];
 	u32 rate = avm_last_audio_rate(dev);
 	u32 hz;
 
+	*valid = false;
 	/* the InfoFrame-present flag is IO 0x60 bit 1 */
 	if (!ready || !(presence & 0x02))
 		return rate;
 	if (avm_i2c_read_block(dev, 0x3e, 0xE3, head, 3) ||
 	    head[0] != 0x84 || head[1] != 0x01 || head[2] != 0x0A)
 		return rate;
-	if (avm_i2c_read_block(dev, 0x3e, 0x1C, pb, 2))
+	/* 0x1C = checksum, 0x1D = DB1, 0x1E = DB2 (sample frequency) */
+	if (avm_i2c_read_block(dev, 0x3e, 0x1C, pb, 3))
 		return rate;
 
-	hz = aif_rate[(pb[1] >> 2) & 0x07];
-	return hz ? hz : rate;		/* 0 = refer to the stream header */
+	hz = aif_rate[(pb[2] >> 2) & 0x07];
+	if (!hz)
+		return rate;		/* 0 = refer to the stream header */
+	*valid = true;
+	return hz;
 }
 
 static void avm_poll_signal(struct avm_device *dev)
@@ -155,7 +164,7 @@ static void avm_poll_signal(struct avm_device *dev)
 	u8 io_lock = 0, io_flags = 0;
 	u8 wb[2] = { 0, 0 }, hb[2] = { 0, 0 };
 	u8 cs = 0, aud_pll = 0, aud_pkt = 0, io_presence = 0;
-	bool lock_change, prev_locked, rate_change;
+	bool lock_change, prev_locked, rate_change, rate_valid = false;
 	u32 prev_rate;
 	unsigned long flags;
 
@@ -196,7 +205,9 @@ static void avm_poll_signal(struct avm_device *dev)
 	sig.colorspace = cs & 0x0F;
 	sig.rgb = (sig.colorspace <= 0x01);
 	sig.audio_locked = (aud_pll & 0x01) && (aud_pkt & 0x01);
-	sig.audio_rate = avm_poll_audio_rate(dev, sig.audio_locked, io_presence);
+	sig.audio_rate = avm_poll_audio_rate(dev, sig.audio_locked, io_presence,
+					    &rate_valid);
+	sig.audio_rate_valid = rate_valid;
 	sig.poll_failures = 0;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);

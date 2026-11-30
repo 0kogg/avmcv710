@@ -89,13 +89,28 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 		 * adapters on one host must not race their measurement. */
 		struct avm_mode *m = &dev->parser.meas;
 		bool interlaced = hw_interlaced || sig.interlaced;
+		bool progressive_match = false;
+
+		/* A locked, measured progressive raster is stronger evidence
+		 * than the word-count heuristic: 1280x800p (512,000 words)
+		 * and 1360x768p (522,240 words) fall inside the 1080i field
+		 * band and used to be forced into interlaced mode, then
+		 * dropped by the exact-size gate forever. */
+		if (!hw_interlaced && sig.w > 0 && sig.h > 0) {
+			u64 expected = (u64)sig.w * sig.h / 2;
+			u64 tol = expected / 50 + 64;
+
+			if (words + tol >= expected && words <= expected + tol)
+				progressive_match = true;
+		}
 
 		/* Tie-breaker: if both scan-mode sources are clear or stale,
 		 * the distinctive per-field word counts of the standard
 		 * interlaced modes still identify a field stream - otherwise
 		 * a 1080i field would be misclassified as a 1920x540
 		 * progressive frame (same guard as the userspace driver). */
-		if (!interlaced && avm_looks_interlaced_words(words)) {
+		if (!interlaced && !progressive_match &&
+		    avm_looks_interlaced_words(words)) {
 			interlaced = true;
 		} else if (interlaced && !sig.interlaced &&
 			   !avm_looks_interlaced_words(words) &&
@@ -595,6 +610,15 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 	 * standby overlay pump (avmcv710-status.c) owns the output while
 	 * the mismatch holds.
 	 */
+	/* Standalone audio has no vb2 consumer to snapshot a buffer format
+	 * into qfmt; the default 1920x1080 would gate every 720p frame and
+	 * keep the PCM muted for the whole session.  Follow the live raster
+	 * when no video consumer is attached. */
+	if (!READ_ONCE(dev->video_streaming)) {
+		WRITE_ONCE(dev->qfmt_w, mode->w);
+		WRITE_ONCE(dev->qfmt_h, mode->h);
+	}
+
 	if (READ_ONCE(dev->qfmt_w) != mode->w ||
 	    READ_ONCE(dev->qfmt_h) != mode->h) {
 		p->fields_woven = 0;

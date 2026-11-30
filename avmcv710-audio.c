@@ -132,7 +132,7 @@ static u32 avm_audio_source_rate(struct avm_device *dev)
 	u32 rate;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	rate = dev->sig.audio_rate;
+	rate = dev->sig.audio_rate_valid ? dev->sig.audio_rate : 0;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	return avm_audio_rate_valid(rate) ? rate : 0;
@@ -185,24 +185,18 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 static int avm_audio_pcm_close(struct snd_pcm_substream *subs)
 {
 	struct avm_audio *a = snd_pcm_substream_chip(subs);
-	struct avm_device *dev;
-	bool was_running;
 	unsigned long flags;
 
-	mutex_lock(&a->dev_lock);
+	/* Never take dev_lock/stream_lock or stop the pipeline here: ALSA
+	 * holds the PCM stream mutex across close, while the parser can be
+	 * inside snd_pcm_period_elapsed() waiting for that same mutex.  A
+	 * blocking stop in this callback deadlocks the two against each
+	 * other.  The pipeline is drained by vb2 STREAMOFF or disconnect,
+	 * both of which run outside ALSA's lock. */
 	spin_lock_irqsave(&a->lock, flags);
-	was_running = a->running;
-	dev = a->dying ? NULL : a->dev;
 	a->substream = NULL;
 	a->running = false;
 	spin_unlock_irqrestore(&a->lock, flags);
-
-	if (dev && was_running) {
-		mutex_lock(&dev->stream_lock);
-		avm_pipeline_stop(dev, false);
-		mutex_unlock(&dev->stream_lock);
-	}
-	mutex_unlock(&a->dev_lock);
 	return 0;
 }
 
@@ -271,13 +265,14 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		/* Only gate new production.  Do not flush the parser workqueue
+		 * or touch dev->stream_lock from inside an ALSA trigger: the
+		 * stream mutex is held here and the parser may be blocked in
+		 * snd_pcm_period_elapsed() on that mutex.  Hardware is parked
+		 * later by vb2 stop or disconnect, outside ALSA's lock. */
 		spin_lock_irqsave(&a->lock, flags);
 		a->running = false;
 		spin_unlock_irqrestore(&a->lock, flags);
-
-		mutex_lock(&dev->stream_lock);
-		avm_pipeline_stop(dev, false);
-		mutex_unlock(&dev->stream_lock);
 		break;
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -362,16 +357,23 @@ static bool avm_audio_muted(struct avm_device *dev)
 {
 	struct avm_parser *p = &dev->parser;
 	unsigned long flags;
-	bool sig_valid, tmds_locked;
+	bool sig_valid, tmds_locked, audio_locked;
 	ktime_t idle;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
 	sig_valid = dev->sig.valid;
 	tmds_locked = dev->sig.tmds_locked;
+	audio_locked = dev->sig.audio_locked;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	/* Positive TMDS unlock reported by ADV7604 */
 	if (sig_valid && !tmds_locked)
+		return true;
+
+	/* A locked video source with no detected HDMI audio packets is bus
+	 * noise, not capture audio.  Only apply this when telemetry is valid:
+	 * during the first poll the sink has no authoritative audio state. */
+	if (sig_valid && tmds_locked && !audio_locked)
 		return true;
 
 	/* Stream parser has lost initial lock */
@@ -510,14 +512,15 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 		app_rate = rt->rate;
 	}
 
-	/* one period_elapsed per completed period sweep (a chunk can carry
-	 * several periods' worth of audio; 8192 B / 1920 B period = 4) */
+	/* ALSA expects one notification per pointer update.  A single packet
+	 * may cross several period boundaries, but calling period_elapsed()
+	 * repeatedly with the same final pointer is wrong and can wake the
+	 * reader multiple times for one buffer write. */
 	if (rt->frame_bits && rt->period_size) {
 		u32 pbytes = frames_to_bytes(rt, rt->period_size);
 
-		if (pbytes)
-			periods = (unsigned int)(a->base / pbytes -
-						 before / pbytes);
+		if (pbytes && a->base / pbytes != before / pbytes)
+			periods = 1;
 	}
 	spin_unlock_irqrestore(&a->lock, flags);
 
@@ -535,7 +538,7 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 	 * card - which cannot run concurrently with a push because fini()
 	 * happens after the parser is stopped and flushed on disconnect.
 	 */
-	while (periods--)
+	if (periods)
 		snd_pcm_period_elapsed(subs);
 }
 

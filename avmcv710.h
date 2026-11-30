@@ -199,6 +199,10 @@ struct avm_signal {
 	bool rgb;		/* HDMI 0x53: <= 0x01 is RGB (vs YCbCr) */
 	u8 colorspace;		/* raw HDMI 0x53 low nibble */
 	bool audio_locked;	/* HDMI 0x04 bit0 (PLL) && 0x18 bit0 (packets) */
+	/* True only for the current poll's successfully decoded InfoFrame.
+	 * The last-known-good rate is retained for logs, but must not pin
+	 * ALSA when telemetry is absent, stale or unreadable. */
+	bool audio_rate_valid;
 	u32 audio_rate;		/* audio sample rate (Hz) from the Audio InfoFrame */
 	u32 w, h;		/* measured active geometry (12-bit, 0 = n/a) */
 	u32 poll_failures;	/* consecutive failed polls */
@@ -313,6 +317,7 @@ struct avm_device {
 	 * producing EP 0x83 data while URBs stay idle is the soft-reload
 	 * no-output symptom (silent FPGA, no halted endpoint to log). */
 	struct delayed_work watch_work;
+	unsigned long watch_started_j;	/* jiffies of the last STREAMON */
 	atomic64_t urb_chunks;	/* completed EP 0x83 chunks, any status */
 	/* Watchdog samples and STREAMON baseline are protected by stream_lock. */
 	u64 watch_last_chunks;	/* chunks at the previous 5 s sample */

@@ -89,6 +89,8 @@ static int avm_cvx_set_all_output_mode_bits(struct avm_device *dev, bool set)
  */
 int avm_cvx8897_set_mode(struct avm_device *dev, bool converted)
 {
+	int ret;
+
 	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true))
 		return -EIO;
 	msleep(AVM_CVX_RESET_DELAY_MS);
@@ -97,16 +99,22 @@ int avm_cvx8897_set_mode(struct avm_device *dev, bool converted)
 	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, false))
 		return -EIO;
 	msleep(AVM_CVX_RESET_DELAY_MS);
-	if (!READ_ONCE(dev->streaming))
+	if (!READ_ONCE(dev->streaming)) {
+		/* Never leave the converter held in reset on cancellation.
+		 * The pin is active low and a later native-mode request may
+		 * skip hardware restoration when cvx_prog_half is false. */
+		(void)avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true);
 		return -ECANCELED;
+	}
 	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true))
 		return -EIO;
 	msleep(AVM_CVX_RESET_DELAY_MS);
 	if (!READ_ONCE(dev->streaming))
 		return -ECANCELED;
 
-	if (avm_cvx_set_all_output_mode_bits(dev, !converted))
-		return -EIO;
+	ret = avm_cvx_set_all_output_mode_bits(dev, !converted);
+	if (ret)
+		return ret;
 	return avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_ENABLE, converted);
 }
 
@@ -265,12 +273,18 @@ static void avm_cvx_work(struct work_struct *work)
 			return;
 		}
 		failures = avm_cvx8897_apply(dev, table);
-		dev->cvx_prog_half = true;
-		dev->cvx_prog_serial = serial;
-		if (failures)
+		if (failures) {
+			/* A partially uploaded table is not a successfully
+			 * programmed mode; keep the cache unknown so the next
+			 * work tick retries restoration/programming. */
+			dev->cvx_prog_half = false;
 			dev_warn_ratelimited(&dev->udev->dev,
 					"cvx8897: %d/%u writes failed\n",
 					failures, AVM_CVX_REG_COUNT);
+		} else {
+			dev->cvx_prog_half = true;
+			dev->cvx_prog_serial = serial;
+		}
 		return;
 	}
 
@@ -281,11 +295,13 @@ static void avm_cvx_work(struct work_struct *work)
 	dev_info(&dev->udev->dev, "cvx8897: restoring native %ux%u@%u\n",
 		 w, h, in_fps);
 	ret = avm_cvx8897_set_mode(dev, false);
-	dev->cvx_prog_half = false;
-	dev->cvx_prog_serial = serial;
-	if (ret)
+	if (!ret) {
+		dev->cvx_prog_half = false;
+		dev->cvx_prog_serial = serial;
+	} else {
 		dev_warn_ratelimited(&dev->udev->dev,
 				"cvx8897: SetMode(native) failed: %d\n", ret);
+	}
 }
 
 void avm_cvx8897_kick(struct avm_device *dev)

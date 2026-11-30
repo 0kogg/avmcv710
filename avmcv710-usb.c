@@ -428,6 +428,15 @@ static void avm_watchdog(struct work_struct *work)
 
 	mutex_lock(&dev->stream_lock);
 	chunks = atomic64_read(&dev->urb_chunks);
+	/* The timer runs from probe; a stream that started <5 s ago has not
+	 * had a full sample window yet. */
+	if (dev->streaming &&
+	    time_before(jiffies, dev->watch_started_j + 5 * HZ)) {
+		dev->watch_last_chunks = chunks;
+		mutex_unlock(&dev->stream_lock);
+		queue_delayed_work(system_dfl_wq, &dev->watch_work, 5 * HZ);
+		return;
+	}
 	if (dev->streaming) {
 		if (chunks == dev->watch_last_chunks) {
 			if (!dev->watch_silent) {

@@ -160,22 +160,6 @@ static void avm_geom_pixfmt(struct v4l2_pix_format *pix, u32 w, u32 h, u8 cs)
 	pix->priv = 0;
 }
 
-static void avm_pixfmt(struct avm_device *dev, struct v4l2_pix_format *pix)
-{
-	u32 w, h;
-	u8 cs = 0xFF;
-	unsigned long flags;
-
-	avm_live_geometry(dev, &w, &h);
-
-	spin_lock_irqsave(&dev->sig_lock, flags);
-	if (dev->sig.valid)
-		cs = dev->sig.colorspace;
-	spin_unlock_irqrestore(&dev->sig_lock, flags);
-
-	avm_geom_pixfmt(pix, w, h, cs);
-}
-
 /*
  * Publish a new source geometry into dev->fmt when the consumer followed
  * the live geometry (follow_source, "leave unchanged"):
@@ -217,13 +201,12 @@ static int avm_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
+	/* G_FMT is observational.  Rewriting dev->fmt here used to undo a
+	 * successful S_FMT (req_w/req_h stayed at the negotiated size while
+	 * fmt moved to the live raster), giving the parser and the splash
+	 * worker two different strides on the same queue. */
 	mutex_lock(&dev->fmt_lock);
-	if (vb2_is_busy(&dev->q)) {
-		f->fmt.pix = dev->fmt;
-	} else {
-		avm_pixfmt(dev, &f->fmt.pix);
-		dev->fmt = f->fmt.pix;
-	}
+	f->fmt.pix = dev->fmt;
 	mutex_unlock(&dev->fmt_lock);
 	return 0;
 }
@@ -717,6 +700,7 @@ int avm_pipeline_start(struct avm_device *dev, bool is_video)
 
 	/* Watchdog baseline: measure a new stream from its start. */
 	dev->watch_last_chunks = atomic64_read(&dev->urb_chunks);
+	dev->watch_started_j = jiffies;
 	dev->watch_silent = false;
 	avm_get_format(dev, &pix);
 	dev_info(&dev->udev->dev,
@@ -794,6 +778,9 @@ err:
 	WRITE_ONCE(dev->streaming, false);
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	flush_workqueue(dev->wq);
+	/* A worker that had already passed its resubmit check can anchor a
+	 * URB after the first kill; disarm that straggler too. */
+	usb_kill_anchored_urbs(&dev->urb_anchor);
 	if (is_video)
 		avm_return_buffers(dev, VB2_BUF_STATE_QUEUED);
 	avm_fpga_work_mode(dev, false);
@@ -815,6 +802,14 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 	} else {
 		dev->audio_streaming = false;
 	}
+
+	/* A vb2 buffer can be popped from vb_bufs and then copied by a
+	 * parser/status worker for several milliseconds.  Wait for those
+	 * deliveries before returning, even when audio keeps the hardware
+	 * running: vb2 reclaims still-active buffers after stop_streaming()
+	 * returns and could otherwise free memory under the memcpy. */
+	if (is_video)
+		flush_workqueue(dev->wq);
 
 	/* Keep hardware pipeline streaming if another consumer is still active */
 	if (dev->video_streaming || dev->audio_streaming)
@@ -842,19 +837,11 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 		avm_fpga_work_mode(dev, false);
 	avm_reset_stream_dma(dev);
 
-	/* Kill in-flight URBs, then wait for parser work to finish.
-	 *
-	 * snd_pcm_period_elapsed() can re-enter avm_audio_pcm_trigger() from
-	 * inside the parser worker (avm_audio_push -> period_elapsed ->
-	 * PCM stop -> avm_pipeline_stop).  Flushing our own workqueue from
-	 * that worker would wait for the worker itself and deadlock forever
-	 * (observed as a D-state kworker in __flush_workqueue).  Disconnect
-	 * flushes the workqueue separately, so skip it only in that exact
-	 * self-reentrant case.
-	 */
+	/* Kill in-flight URBs, then wait for parser work to finish.  ALSA
+	 * callbacks no longer call into this function, so the workqueue is
+	 * never flushed from one of its own workers. */
 	usb_kill_anchored_urbs(&dev->urb_anchor);
-	if (current_work() != &dev->parse_work)
-		flush_workqueue(dev->wq);
+	flush_workqueue(dev->wq);
 
 	/*
 	 * A worker that passed the streaming check just before the kill can
