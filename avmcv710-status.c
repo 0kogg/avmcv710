@@ -315,7 +315,7 @@ static void avmcv710_splash_tick(struct avmcv710_device *dev)
 
 	if (dev->splash_frame && dev->splash_words)
 		avmcv710_deliver_frame(dev, dev->splash_frame, dev->splash_words,
-				       target_w, target_h);
+				       target_w, target_h, V4L2_FIELD_NONE);
 }
 
 static void avmcv710_status_work_fn(struct work_struct *work)

@@ -51,13 +51,13 @@ Built, awaiting user install/test:
 | Capability | Official driver | avmcv710 kernel | Status |
 | --- | --- | --- | --- |
 | Video capture @ source rate | yes | yes | ✅ |
-| Geometry resets passthrough | yes (Scaler off by default) | yes (never scales) | ✅ |
+| Geometry passthrough | `avmu3c877_x64.inf` enables scaler capability with user control and sets `UserEnableScaler=0` | FPGA passthrough | ✅ |
 | Short/partial frame (re-lock) | kept, black-padded `0x80108010` | kept, black-padded (`AVM_PAD_WORD`) | ✅ (test pending) |
-| Res/fps change without restart | yes | yes (V4L2_EVENT_SOURCE_CHANGE) | ✅ |
+| Live HDMI geometry / scan changes | RECentral polls input parameters and rebuilds its graph | Publishes geometry and scan mode, then emits V4L2 source-change events. A client replaces buffers for a new geometry. | Updated kernel path needs hardware verification |
 | "Video Input Frame Rate" 60/50/30/25 | CVX8897 | CVX8897, opt-in; menu = {native, native/2} only | ✅ |
 | Audio S16LE stereo | yes (PCM) | ALSA capture PCM enabled by default. Supports standalone capture and pins all seven HDMI rates from 32 to 192 kHz from the Audio InfoFrame. | 32/44.1/48 kHz hardware verified, higher rates pending |
 | No-signal overlay | yes (BMP splice) | 640x480 BMP (macOS rendition) composited at live geometry, RLE-stored (2026-10-16) | ✅ (test pending) |
-| Out-of-range overlay | yes | receiver-driven **and** non-native S_FMT request (`avm_req_mismatch`), 2026-10-16 | ✅ (test pending) |
+| Out-of-range overlay | `avmu3_x64.sys` references the packaged standby bitmap | Unsupported receiver timing or a new raster that differs from the queued layout | ✅ (test pending) |
 | Content-protection overlay | yes | compiled in (`aver_custom_content_protection.bmp`); trigger not wired (HDCP doc only) | 🟡 doc |
 | Receiver status (lock/RGB/rate) | ~10 Hz poll | 1 Hz poll while streaming → `dev->sig` | ✅ (test pending) |
 | Warm restart without replug | yes | watchdog diagnosis; opt-in `auto_reset=1` | 🟡 TODO-4 |
@@ -1195,3 +1195,50 @@ long capture. Drift with those conditions healthy isolates the consumer side
 Hardware checks pending. Unbind or unplug with a PCM open, then close it.
 With an 88.2, 96, 176.4 or 192 kHz source, check that the receiver reports its
 rate, that a new PCM open adopts it and that a missing InfoFrame preserves it.
+
+### 2026-11-30 — HDMI source change audit and RECentral graph rebuild
+
+- RECentral 1.3.0.116's `Data1.cab` contains `recentral.exe`. Its
+  `CAVSMainWnd::OnTimer` strings include `Check Resolution/Frame rate/Scan
+  mode/ Signal status` and `Rebuild graph for resolution changed`, with
+  source and graph dimensions and old and new scan mode and frame rate.
+  This identifies application-driven polling and graph rebuilding. The
+  strings leave the exact pin/buffer sequence and any additional driver
+  event mechanism undetermined. `profile.xml` contains recording and
+  streaming presets, including `1920x1080` at 30 fps.
+- CV710 3.0.64.118's `avmu3_x64.sys` logs resolution search and hardware
+  reads, SD/HD/PC input resolutions and distinct progressive/interlaced
+  rates, and references `aver_custom_no_signal.bmp` and
+  `aver_custom_out_of_range.bmp`. The installer ships both 640×480 assets.
+  `avmu3c877_x64.inf` sets `ENABLE_SCALER=1`, `SCALER_OP_MODE=2`
+  (user control) and `UserEnableScaler=0`. These payloads did not establish
+  a live Windows VID_STD write policy.
+- The community port's `UsbStream.cpp` explicitly leaves ADV7604 VID_STD
+  at HDMI auto-detect 0x06. `lgxdevice.cpp` confirms new modes over four
+  frames/fields and cross-checks the receiver width. `SdlVideoOutput.cpp`
+  updates the texture when the raster changes and `V4LFrameOutput.cpp`
+  renegotiates its loopback format or drops mismatching frames.
+- The kernel now locks on width, height and scan mode, resets field
+  parity and its cadence window, and publishes source geometry and scan
+  under the receiver snapshot lock before queuing a source-change event.
+  TRY_FMT exposes the new raster and field layout while G_FMT keeps the
+  allocated queue description. Frame interval enumeration uses the
+  parser-confirmed scan mode. S_PARM returns the measured delivered rate
+  when available. A geometry or scan change invalidates the old measured
+  rate until a new estimate is available. A scan-only change keeps the
+  same stride and frame size and marks subsequent frames with their field
+  type. An incompatible queue continues receiving the out-of-range card
+  until a client replaces its buffers. The four-sample confirmation and
+  stale receiver-width guard still apply, so some switches wait for the
+  next receiver poll.
+- OBS Studio 32.2.2's Linux V4L2 source (`plugins/linux-v4l2/v4l2-input.c`)
+  selects frame-read readiness without subscribing to or dequeuing source
+  events. Automatic renegotiation in that version requires application
+  support. A client that subscribes can stop, release, renegotiate and
+  restart on the same file descriptor.
+
+Acceptance on hardware: switch 1080p↔720p and progressive↔interlaced with
+a V4L2 event subscriber. Check TRY_FMT, frame interval enumeration and
+buffer field metadata, and verify recovery after releasing/replacing
+buffers without closing the device. Check that the older queue shows the
+out-of-range card through a geometry change and resumes without shear.

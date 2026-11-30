@@ -165,8 +165,8 @@ struct avmcv710_parser {
 	/* mode hysteresis (needs 4 consecutive matching frames) */
 	u32 pending_w, pending_h, pending_count;
 	u32 active_w, active_h;
+	bool pending_interlaced;
 	bool active_interlaced;	/* locked mode is interlaced */
-	u32 target_words;	/* words expected for active mode */
 	unsigned int mode_serial; /* bumped on each locked switch */
 	u32 frame_sequence;	/* DQBUF sequence counter (V4L2_BUF.sequence) */
 
@@ -263,9 +263,10 @@ struct avmcv710_device {
 	struct avmcv710_parser parser;
 
 	/* ADV7604 telemetry poll (avmcv710-status.c). Armed only while streaming. */
-	spinlock_t sig_lock;		/* protects dev->sig */
+	spinlock_t sig_lock;		/* protects receiver and source snapshots */
 	struct avmcv710_signal sig;
 	u32 source_w, source_h;		/* last parser-locked raster, under sig_lock */
+	bool source_interlaced;
 	struct delayed_work status_work;
 	bool status_inited;		/* work initialized (probe err-path guard) */
 	u32 status_tick;		/* tick counter for the poll/pump cadence */
@@ -331,7 +332,8 @@ bool avmcv710_cvx8897_enabled(void);
 
 /* avmcv710-video.c */
 int avmcv710_video_register(struct avmcv710_device *dev);
-void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h);
+void avmcv710_source_change(struct avmcv710_device *dev,
+			   const struct avmcv710_mode *mode);
 int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video);
 void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video);
 
@@ -351,7 +353,7 @@ void avmcv710_usb_release(struct avmcv710_device *dev);
 void avmcv710_parser_reset(struct avmcv710_device *dev);
 void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count);
 void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words,
-			    u32 width, u32 height);
+			    u32 width, u32 height, enum v4l2_field field);
 
 /* avmcv710-audio.c */
 int avmcv710_audio_init(struct avmcv710_device *dev);
