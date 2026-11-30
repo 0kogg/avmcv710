@@ -842,9 +842,19 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 		avm_fpga_work_mode(dev, false);
 	avm_reset_stream_dma(dev);
 
-	/* Kill in-flight URBs, then wait for parser work to finish. */
+	/* Kill in-flight URBs, then wait for parser work to finish.
+	 *
+	 * snd_pcm_period_elapsed() can re-enter avm_audio_pcm_trigger() from
+	 * inside the parser worker (avm_audio_push -> period_elapsed ->
+	 * PCM stop -> avm_pipeline_stop).  Flushing our own workqueue from
+	 * that worker would wait for the worker itself and deadlock forever
+	 * (observed as a D-state kworker in __flush_workqueue).  Disconnect
+	 * flushes the workqueue separately, so skip it only in that exact
+	 * self-reentrant case.
+	 */
 	usb_kill_anchored_urbs(&dev->urb_anchor);
-	flush_workqueue(dev->wq);
+	if (current_work() != &dev->parse_work)
+		flush_workqueue(dev->wq);
 
 	/*
 	 * A worker that passed the streaming check just before the kill can
