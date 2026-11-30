@@ -57,9 +57,10 @@ everything here.
   interlace, measured geometry).
 - **Mode-switch hysteresis.** The geometry only changes after 4 consecutive
   frames of the new size.
-- **Frame-rate conversion.** `cvx8897=1` (default) maps `S_PARM` onto the
-  CVX8897. The advertised interval menu is `{native, native/2}` when a
-  half-rate table exists for the source mode.
+- **Frame-rate conversion.** Disabled by default (`cvx8897=0`) so the
+  consumer always sees the full source rate. Set `cvx8897=1` to map
+  `S_PARM` onto the CVX8897; the menu then offers `{native, native/2}`
+  when a half-rate table exists for the source mode.
 - **Audio.** Registers an ALSA capture PCM
   (`hw:CARD=AVMCV710`, S16LE stereo). The sink is pinned to the source's
   sample rate (32 / 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz), read from the

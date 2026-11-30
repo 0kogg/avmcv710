@@ -258,7 +258,8 @@ Decision tree (implement based ONLY on the result):
   The source rate comes from the Audio InfoFrame (INFOFRAME page, slave 0x3e;
   2026-10-16).  Production cadence (measured payload byte rate) is reported in
   the same status line for drift diagnosis.
-- **Converter (CVX8897):** on by default (`cvx8897`, runtime-writable).
+- **Converter (CVX8897):** off by default (`cvx8897`, runtime-writable);
+  enabling it lets S_PARM request halve-rate conversion.
   `avm_cvx8897_half_rate()` maps
   (w,h,fps,rgb) to a table; 1080p→60:30/50:25, 720p→same (including dedicated
   720p60 RGB table via HDMI 0x34 reg 0x53), other geometries 60→30 only;

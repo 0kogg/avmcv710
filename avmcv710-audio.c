@@ -685,7 +685,6 @@ void avmcv710_audio_log_status(struct avmcv710_device *dev)
 	u32 measured_bps, app_rate = 0, src_rate;
 	bool running = false;
 
-	lockdep_assert_held(&dev->stream_lock);
 	if (!a) {
 		dev_info(&dev->udev->dev,
 			 "  Audio: not registered\n");

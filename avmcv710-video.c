@@ -214,29 +214,14 @@ static int avmcv710_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	return 0;
 }
 
-static const struct {
-	u32 width;
-	u32 height;
-} avmcv710_frame_sizes[] = {
-	{ 1920, 1080 },
-	{ 1280,  720 },
-	{  720,  576 },
-	{  720,  480 },
-	{  640,  480 },
-};
-
-/* Standard geometries the DirectShow pin table exposes (resolution menu). */
-
 static int avmcv710_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct avmcv710_device *dev = video_drvdata(file);
 	struct v4l2_pix_format *pix = &f->fmt.pix;
 	u32 live_w, live_h;
-	u32 req_w = pix->width, req_h = pix->height;
 	u32 best_w, best_h;
 	u8 cs = 0xFF;
 	unsigned long flags;
-	int i;
 
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
@@ -248,21 +233,16 @@ static int avmcv710_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		cs = dev->sig.colorspace;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
+	/*
+	 * The FPGA has no scaler: the only geometry it can deliver is the
+	 * live receiver raster.  Accepting anything else left qfmt pinned to
+	 * a different size, the parser dropped every live frame, and the
+	 * consumer saw only the standby overlay at a stale cadence (reported
+	 * as a bogus 30 fps cap with heavy lag).  Always return the live
+	 * geometry, as V4L2 permits for a capture-only device.
+	 */
 	best_w = live_w;
 	best_h = live_h;
-	if (req_w == live_w && req_h == live_h) {
-		best_w = live_w;
-		best_h = live_h;
-	} else {
-		for (i = 0; i < ARRAY_SIZE(avmcv710_frame_sizes); i++) {
-			if (req_w == avmcv710_frame_sizes[i].width &&
-			    req_h == avmcv710_frame_sizes[i].height) {
-				best_w = req_w;
-				best_h = req_h;
-				break;
-			}
-		}
-	}
 
 	pix->width = best_w;
 	pix->height = best_h;
@@ -291,7 +271,6 @@ static int avmcv710_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 static int avmcv710_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct avmcv710_device *dev = video_drvdata(file);
-	u32 live_w, live_h;
 	int ret;
 
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -316,17 +295,11 @@ static int avmcv710_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	WRITE_ONCE(dev->req_h, f->fmt.pix.height);
 
 	/*
-	 * Decide whether the consumer pinned a geometry or accepted the live
-	 * one.  When it accepted the live geometry (OBS "leave unchanged"),
-	 * a mid-stream source resolution change is followed: the parser
-	 * publishes the new mode into dev->fmt and fires SOURCE_CHANGE so
-	 * the consumer renegotiates buffers at the new raster.  When it
-	 * pinned a different geometry, the vendor behavior holds instead:
-	 * the out-of-range overlay stays up until the source matches.
+	 * try_fmt() already forced the live geometry, so every successful
+	 * S_FMT is a "leave unchanged" negotiation.  A mid-stream source
+	 * resolution change is then followed and reported with SOURCE_CHANGE.
 	 */
-	avmcv710_live_geometry(dev, &live_w, &live_h);
-	WRITE_ONCE(dev->follow_source,
-		   f->fmt.pix.width == live_w && f->fmt.pix.height == live_h);
+	WRITE_ONCE(dev->follow_source, true);
 out:
 	mutex_unlock(&dev->fmt_lock);
 	return ret;
@@ -359,35 +332,23 @@ static int avmcv710_enum_framesizes(struct file *file, void *fh,
 			       struct v4l2_frmsizeenum *fsize)
 {
 	struct avmcv710_device *dev = video_drvdata(file);
-	u32 live_w, live_h, seen = 0, i;
+	u32 live_w, live_h;
 
 	if (fsize->pixel_format != V4L2_PIX_FMT_YUYV)
 		return -EINVAL;
 
+	/* The FPGA cannot scale.  Advertising other resolutions invites the
+	 * consumer to negotiate a buffer geometry the parser can never fill,
+	 * which used to leave OBS showing only the standby overlay.
+	 */
+	if (fsize->index != 0)
+		return -EINVAL;
+
 	avmcv710_live_geometry(dev, &live_w, &live_h);
-
-	/* Index 0 is always the currently live/detected geometry */
-	if (fsize->index == 0) {
-		fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-		fsize->discrete.width = live_w;
-		fsize->discrete.height = live_h;
-		return 0;
-	}
-
-	/* Skip any standard table entry that duplicates live_w x live_h */
-	for (i = 0; i < ARRAY_SIZE(avmcv710_frame_sizes); i++) {
-		if (avmcv710_frame_sizes[i].width == live_w &&
-		    avmcv710_frame_sizes[i].height == live_h)
-			continue;
-		seen++;
-		if (seen == fsize->index) {
-			fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-			fsize->discrete.width = avmcv710_frame_sizes[i].width;
-			fsize->discrete.height = avmcv710_frame_sizes[i].height;
-			return 0;
-		}
-	}
-	return -EINVAL;
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->discrete.width = live_w;
+	fsize->discrete.height = live_h;
+	return 0;
 }
 
 /*
