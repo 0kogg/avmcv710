@@ -262,7 +262,5 @@ int avm_bootstrap(struct avm_device *dev)
 	}
 
 	kfree(scratch);
-	if (!ret)
-		dev->bootstrapped = true;
 	return ret;
 }

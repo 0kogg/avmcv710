@@ -73,11 +73,25 @@ struct avm_audio;
 
 /*
  * HDMI audio sample rate assumed when the Audio InfoFrame is absent or
- * unreadable (Hz).  The capture PCM advertises 32/44.1/48 kHz; the source's
- * real rate is read from the Audio InfoFrame by the status poll and published
- * in struct avm_signal.
+ * unreadable (Hz) and no valid rate has been published yet.
  */
 #define AVM_AUDIO_RATE_DEFAULT	48000u
+
+static inline bool avm_audio_rate_valid(u32 rate)
+{
+	switch (rate) {
+	case 32000:
+	case 44100:
+	case 48000:
+	case 88200:
+	case 96000:
+	case 176400:
+	case 192000:
+		return true;
+	default:
+		return false;
+	}
+}
 
 /* Streaming pipeline.  Latency = (urbs - 1) chunks of pre-buffering: each
  * chunk is 2 MB, so 4 URBs hold ~1 frame of slack at 1080p60 (~33 ms) while
@@ -222,7 +236,9 @@ struct avm_device {
 	struct video_device vdev;
 	struct vb2_queue q;
 
-	struct v4l2_pix_format fmt;	/* current negotiated format */
+	/* Workers can publish or read fmt while stream_lock is held by vb2. */
+	struct mutex fmt_lock;
+	struct v4l2_pix_format fmt;	/* protected by fmt_lock */
 
 	/* Negotiated buffer geometry: what the consumer last asked S_FMT for.
 	 * The FPGA cannot scale, so when this differs from the live source
@@ -246,6 +262,7 @@ struct avm_device {
 	struct mutex ctrl_lock;
 
 	/* streaming */
+	bool disconnected;		/* protected by stream_lock */
 	bool streaming;			/* protected by stream_lock */
 	bool video_streaming;		/* video consumer active */
 	bool audio_streaming;		/* audio consumer active */
@@ -276,13 +293,12 @@ struct avm_device {
 	u32 splash_w, splash_h, splash_words;
 
 	/* ALSA capture PCM (avmcv710-audio.c): the parser pushes 0x58 audio
-	 * payload bytes into the PCM DMA buffer.  NULL until probe registers
-	 * it and after fini, so every reader lives behind READ_ONCE. */
+	 * payload bytes into the PCM DMA buffer. Published at registration
+	 * and cleared after the parser drains on disconnect. */
 	struct avm_audio *audio;
 
 	/* USB plumbing */
 	struct usb_anchor urb_anchor;	/* anchored streaming URBs */
-	bool bootstrapped;
 
 	/* CVX8897 frame-rate converter (avmcv710-cvx8897.c).  The converter
 	 * worker runs on its own workqueue because programming it sleeps ~3 s
@@ -298,6 +314,7 @@ struct avm_device {
 	 * no-output symptom (silent FPGA, no halted endpoint to log). */
 	struct delayed_work watch_work;
 	atomic64_t urb_chunks;	/* completed EP 0x83 chunks, any status */
+	/* Watchdog samples and STREAMON baseline are protected by stream_lock. */
 	u64 watch_last_chunks;	/* chunks at the previous 5 s sample */
 	bool watch_silent;	/* last sample found the pipe idle */
 	u64 watch_silent_at;	/* seconds when the silence was spotted */
@@ -329,6 +346,7 @@ bool avm_cvx8897_enabled(void);
 int avm_video_register(struct avm_device *dev);
 void avm_source_change(struct avm_device *dev);
 void avm_live_geometry(struct avm_device *dev, u32 *w, u32 *h);
+void avm_get_format(struct avm_device *dev, struct v4l2_pix_format *pix);
 void avm_publish_geometry(struct avm_device *dev, u32 w, u32 h);
 bool avm_req_mismatch(struct avm_device *dev, u32 w, u32 h);
 int avm_pipeline_start(struct avm_device *dev, bool is_video);

@@ -73,7 +73,6 @@ void avm_return_buffers(struct avm_device *dev, enum vb2_buffer_state state)
 void avm_usb_release(struct avm_device *dev)
 {
 	avm_status_fini(dev);
-	avm_audio_fini(dev);
 	avm_cvx8897_fini(dev);
 	destroy_workqueue(dev->wq);
 	avm_free_urbs(dev);
@@ -279,6 +278,7 @@ static int avm_usb_probe(struct usb_interface *intf,
 	dev->udev = usb_get_dev(udev);
 	dev->intf = intf;
 	mutex_init(&dev->stream_lock);
+	mutex_init(&dev->fmt_lock);
 	mutex_init(&dev->ctrl_lock);
 	spin_lock_init(&dev->urbs_lock);
 	INIT_LIST_HEAD(&dev->drain_list);
@@ -371,7 +371,6 @@ static int avm_usb_probe(struct usb_interface *intf,
 	/* STREAMON watchdog: armed before registration (queue_work only
 	 * below, once all failure paths are gone), cancelled on disconnect. */
 	atomic64_set(&dev->urb_chunks, 0);
-	dev->watch_silent = false;
 	INIT_DELAYED_WORK(&dev->watch_work, avm_watchdog);
 
 	ret = avm_video_register(dev);
@@ -425,10 +424,11 @@ static void avm_watchdog(struct work_struct *work)
 {
 	struct avm_device *dev = container_of(work, struct avm_device,
 					      watch_work.work);
-	u64 chunks = atomic64_read(&dev->urb_chunks);
-	bool streaming = READ_ONCE(dev->streaming);
+	u64 chunks;
 
-	if (streaming) {
+	mutex_lock(&dev->stream_lock);
+	chunks = atomic64_read(&dev->urb_chunks);
+	if (dev->streaming) {
 		if (chunks == dev->watch_last_chunks) {
 			if (!dev->watch_silent) {
 				dev->watch_silent = true;
@@ -452,6 +452,7 @@ static void avm_watchdog(struct work_struct *work)
 		}
 	}
 	dev->watch_last_chunks = chunks;
+	mutex_unlock(&dev->stream_lock);
 	/* system_wq is deprecated; system_dfl_wq is the unbound default. */
 	queue_delayed_work(system_dfl_wq, &dev->watch_work, 5 * HZ);
 }
@@ -473,9 +474,10 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	 */
 	mutex_lock(&dev->stream_lock);
 	was_streaming = dev->streaming;
-	dev->video_streaming = false;
+	dev->disconnected = true;
+	WRITE_ONCE(dev->video_streaming, false);
 	dev->audio_streaming = false;
-	dev->streaming = false;
+	WRITE_ONCE(dev->streaming, false);
 	mutex_unlock(&dev->stream_lock);
 
 	/* Stop the receiver telemetry poll before tearing down URBs */
@@ -499,6 +501,8 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	cancel_delayed_work_sync(&dev->watch_work);
 	flush_workqueue(dev->wq);
+	/* Catch any URB the parser re-submitted during the first kill. */
+	usb_kill_anchored_urbs(&dev->urb_anchor);
 	cancel_work_sync(&dev->cvx_work);
 
 	/*
@@ -506,10 +510,8 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	 * a registered sound card holds a reference on its driver module, so
 	 * an unbind that merely unregisters the video node used to leave the
 	 * module "in use" with no way to rmmod it (the OBS freeze saga).  The
-	 * parser flush above guarantees no 0x58 push can race the dying flag;
-	 * a still-open arecord keeps working and defers the actual card free
-	 * (snd_card_free_when_closed), which pins the module until closed -
-	 * exactly right: the driver must not vanish under a live PCM.
+	 * parser flush above drains audio pushes.  A still-open PCM defers
+	 * the card free and holds the module until the client closes it.
 	 */
 	avm_audio_fini(dev);
 

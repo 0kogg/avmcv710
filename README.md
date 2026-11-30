@@ -10,8 +10,8 @@ An independent, reverse-engineered V4L2 kernel driver for the AVerMedia
 
 The driver replays the vendor's FX3 / ADV7604 / ECP3 bring-up over the device's
 control endpoint, parses the FPGA's C0/C1-framed DMA stream, and exposes the
-result as a standard V4L2 `YUYV` capture node, with an opt-in ALSA capture PCM
-for the embedded audio.
+result as a standard V4L2 `YUYV` capture node and an ALSA capture PCM for the
+embedded audio.
 
 It is the kernel-space sibling of the userspace driver
 [`cv710userspace`](https://github.com/merkalev/cv710userspace). That project, together with the
@@ -20,7 +20,7 @@ everything here.
 
 - **Hardware:** `07ca:0710` (AVerMedia ExtremeCap U3); binds interface 0 only.
 - **Status:** video capture is feature-complete. Audio and hardware frame-rate
-  conversion are opt-in.
+  conversion are enabled by default.
 - **Docs:** the parity matrix, the reverse-engineering ledger and the open
   tickets are in [`docs/DEVLOG.md`](docs/DEVLOG.md); [`AGENTS.md`](AGENTS.md)
   is the continuation handoff, and worth reading before changing behaviour.
@@ -51,15 +51,15 @@ everything here.
   frames, including the CV-28k re-classification for spuriously interlaced
   480p/576p.
 - **Standby overlays.** No-signal and out-of-range, built from the vendor's
-  640x480 bitmaps, RLE-compressed into the module, decoded per kind and scaled
-  to fill the frame.
+  640x480 bitmaps, RLE-compressed into the module, decoded per kind and drawn
+  at 1:1 pixel size in the centre of the frame.
 - **Receiver status.** A 1 Hz ADV7604 poll while streaming (TMDS lock,
   interlace, measured geometry).
 - **Mode-switch hysteresis.** The geometry only changes after 4 consecutive
   frames of the new size.
-- **Frame-rate conversion (opt-in).** `cvx8897=1` maps `S_PARM` onto the
-  CVX8897; the advertised interval menu is `{native, native/2}`, because the
-  converter can only halve the source rate.
+- **Frame-rate conversion.** `cvx8897=1` (default) maps `S_PARM` onto the
+  CVX8897. The advertised interval menu is `{native, native/2}` when a
+  half-rate table exists for the source mode.
 - **Audio.** Registers an ALSA capture PCM
   (`hw:CARD=AVMCV710`, S16LE stereo). The sink is pinned to the source's
   sample rate (32 / 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz), read from the
@@ -73,10 +73,12 @@ everything here.
 
 ## Build and install
 
-Out-of-tree against the running kernel. The `Makefile` inspects
-`$(KDIR)/include/config/auto.conf` for `CONFIG_CC_IS_CLANG=y` and sets
-`LLVM=1` automatically on Clang-built kernels (CachyOS and others), while
-building normally on GCC kernels.
+Build out of tree against the running kernel's headers with GNU Make and
+Python 3. Keep the `cv710userspace` checkout beside this repo for its overlay
+bitmaps in `assets/` and converter tables in `tools/cvx8897/`. Set
+`AVM_INPUTS=/path/to/cv710userspace` if it lives elsewhere. The `Makefile`
+reads `$(KDIR)/.config` and sets `LLVM=1` when `CONFIG_CC_IS_CLANG=y`.
+The target kernel needs ALSA PCM support (`CONFIG_SND_PCM`).
 
 ```sh
 make
@@ -100,12 +102,13 @@ sudo ./fix-driver.sh                 # reload clean module (audio enabled by def
 sudo ./fix-driver.sh avm_audio=0     # disable ALSA card (video-only)
 ```
 
-`fix-driver.sh` installs the tree build first whenever its `srcversion` differs
-from the loaded module, so "I edited it but nothing changed" cannot silently
-happen.
+`fix-driver.sh` compares the tree build's `srcversion` with the installed
+module to decide whether to install it before reloading.
 
-`avmcv710-bmp.h` and `avmcv710-cvx8897.h` are generated and gitignored, and the
-`Makefile` regenerates them automatically before invoking Kbuild if missing.
+Kbuild generates the gitignored headers `avmcv710-bmp.h` and
+`avmcv710-cvx8897.h` before compiling their consumers. `make dkms-install`
+stages both generator scripts and their inputs so later DKMS rebuilds can
+generate the headers without the companion checkout.
 
 ## Test
 
@@ -136,7 +139,7 @@ output mode first.
 
 | Parameter | Type / access | Default | Meaning |
 | --- | --- | --- | --- |
-| `cvx8897` | int, 0644 (runtime) | `0` | `1` = follow `S_PARM` through the CVX8897 frame-rate converter |
+| `cvx8897` | int, 0644 (runtime) | `1` (on) | Follow `S_PARM` through the CVX8897 frame-rate converter (`0` to disable) |
 | `avm_audio` | bool, 0444 | `1` (on) | register the `AVMCV710` ALSA capture card at probe (`0` to disable) |
 | `avm_audio_index` | int, 0444 | `-1` | ALSA card index (`-1` = auto) |
 | `avm_audio_id` | charp, 0444 | `"AVMCV710"` | ALSA card id |
@@ -153,13 +156,13 @@ output mode first.
 | `avmcv710-parser.c` | C0/C1/audio framing parser, mode detect, reconcile, weaving, delivery |
 | `avmcv710-usb.c` | probe/disconnect, URB pipeline, parse workqueue, teardown, watchdog |
 | `avmcv710-video.c` | V4L2 + vb2 queue, format negotiation, `VIDIOC_LOG_STATUS`, streaming lifecycle |
-| `avmcv710-cvx8897.c` | CVX8897 frame-rate converter (opt-in) |
-| `avmcv710-audio.c` | ALSA capture PCM (opt-in, S16LE stereo at the source rate) |
+| `avmcv710-cvx8897.c` | CVX8897 frame-rate converter |
+| `avmcv710-audio.c` | ALSA capture PCM (S16LE stereo at the source rate) |
 | `avmcv710-status.c` | ADV7604 status poll (1 Hz), audio rate, standby overlays |
 | `avmcv710-bootstrap.h` | tracked, pre-parsed 871-command bootstrap table |
 | `avmcv710-bmp.h` | generated (gitignored) RLE standby overlays |
 | `avmcv710-cvx8897.h` | generated (gitignored) CVX8897 register tables |
-| `dkms.conf` | DKMS configuration (auto-generates headers and builds `avmcv710.ko`) |
+| `dkms.conf` | DKMS configuration for building `avmcv710.ko` through Kbuild |
 | `fix-driver.sh` | clean reload helper (closes OBS, checks `srcversion`, installs the tree build) |
 | `tools/gen_bootstrap.py` | generates `avmcv710-bootstrap.h` |
 | `tools/check_bootstrap.py` | verifies the bootstrap against the vendor binaries |

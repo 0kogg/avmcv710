@@ -177,8 +177,8 @@ static void avm_pixfmt(struct avm_device *dev, struct v4l2_pix_format *pix)
 }
 
 /*
- * Publish a new source geometry into dev->fmt.  Only valid when the
- * consumer followed the live geometry (follow_source, "leave unchanged"):
+ * Publish a new source geometry into dev->fmt when the consumer followed
+ * the live geometry (follow_source, "leave unchanged"):
  * the mode-acquisition path in the parser calls this, then queues
  * V4L2_EVENT_SOURCE_CHANGE, and the consumer renegotiates buffers against
  * the new geometry.  The queued buffers still carry the old geometry, so
@@ -187,7 +187,7 @@ static void avm_pixfmt(struct avm_device *dev, struct v4l2_pix_format *pix)
  */
 void avm_publish_geometry(struct avm_device *dev, u32 w, u32 h)
 {
-	struct v4l2_pix_format pix;
+	struct v4l2_pix_format pix = {};
 	u8 cs = 0xFF;
 	unsigned long flags;
 
@@ -197,7 +197,17 @@ void avm_publish_geometry(struct avm_device *dev, u32 w, u32 h)
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	avm_geom_pixfmt(&pix, w, h, cs);
-	dev->fmt = pix;
+	mutex_lock(&dev->fmt_lock);
+	if (dev->follow_source)
+		dev->fmt = pix;
+	mutex_unlock(&dev->fmt_lock);
+}
+
+void avm_get_format(struct avm_device *dev, struct v4l2_pix_format *pix)
+{
+	mutex_lock(&dev->fmt_lock);
+	*pix = dev->fmt;
+	mutex_unlock(&dev->fmt_lock);
 }
 
 static int avm_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
@@ -207,13 +217,14 @@ static int avm_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
+	mutex_lock(&dev->fmt_lock);
 	if (vb2_is_busy(&dev->q)) {
 		f->fmt.pix = dev->fmt;
-		return 0;
+	} else {
+		avm_pixfmt(dev, &f->fmt.pix);
+		dev->fmt = f->fmt.pix;
 	}
-
-	avm_pixfmt(dev, &f->fmt.pix);
-	dev->fmt = f->fmt.pix;
+	mutex_unlock(&dev->fmt_lock);
 	return 0;
 }
 
@@ -294,6 +305,7 @@ static int avm_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 static int avm_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct avm_device *dev = video_drvdata(file);
+	u32 live_w, live_h;
 	int ret;
 
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -301,9 +313,10 @@ static int avm_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	if (vb2_is_busy(&dev->q))
 		return -EBUSY;
 
+	mutex_lock(&dev->fmt_lock);
 	ret = avm_try_fmt(file, fh, f);
 	if (ret)
-		return ret;
+		goto out;
 	dev->fmt = f->fmt.pix;
 
 	/*
@@ -325,15 +338,12 @@ static int avm_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	 * pinned a different geometry, the vendor behavior holds instead:
 	 * the out-of-range overlay stays up until the source matches.
 	 */
-	{
-		u32 live_w, live_h;
-
-		avm_live_geometry(dev, &live_w, &live_h);
-		WRITE_ONCE(dev->follow_source,
-			   f->fmt.pix.width == live_w &&
-			   f->fmt.pix.height == live_h);
-	}
-	return 0;
+	avm_live_geometry(dev, &live_w, &live_h);
+	WRITE_ONCE(dev->follow_source,
+		   f->fmt.pix.width == live_w && f->fmt.pix.height == live_h);
+out:
+	mutex_unlock(&dev->fmt_lock);
+	return ret;
 }
 
 /* Single HDMI input. */
@@ -679,11 +689,17 @@ static void avm_buf_queue(struct vb2_buffer *vb)
 
 int avm_pipeline_start(struct avm_device *dev, bool is_video)
 {
+	struct v4l2_pix_format pix;
 	int ret, i = 0;
 
 	/* dev->stream_lock is held by the caller */
+	if (dev->disconnected) {
+		if (is_video)
+			avm_return_buffers(dev, VB2_BUF_STATE_QUEUED);
+		return -ENODEV;
+	}
 	if (is_video)
-		dev->video_streaming = true;
+		WRITE_ONCE(dev->video_streaming, true);
 	else
 		dev->audio_streaming = true;
 
@@ -702,9 +718,10 @@ int avm_pipeline_start(struct avm_device *dev, bool is_video)
 	/* Watchdog baseline: measure a new stream from its start. */
 	dev->watch_last_chunks = atomic64_read(&dev->urb_chunks);
 	dev->watch_silent = false;
+	avm_get_format(dev, &pix);
 	dev_info(&dev->udev->dev,
 		 "STREAMON: %ux%u YUYV, cvx=%s req_fps=%u (trigger=%s)\n",
-		 dev->fmt.width, dev->fmt.height,
+		 pix.width, pix.height,
 		 avm_cvx8897_enabled() ? "on" : "off",
 		 READ_ONCE(dev->cvx_req_fps),
 		 is_video ? "video" : "audio");
@@ -781,7 +798,7 @@ err:
 		avm_return_buffers(dev, VB2_BUF_STATE_QUEUED);
 	avm_fpga_work_mode(dev, false);
 	if (is_video)
-		dev->video_streaming = false;
+		WRITE_ONCE(dev->video_streaming, false);
 	else
 		dev->audio_streaming = false;
 	return ret;
@@ -793,7 +810,7 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 
 	/* dev->stream_lock is held by the caller */
 	if (is_video) {
-		dev->video_streaming = false;
+		WRITE_ONCE(dev->video_streaming, false);
 		avm_return_buffers(dev, VB2_BUF_STATE_ERROR);
 	} else {
 		dev->audio_streaming = false;
@@ -821,7 +838,8 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 	 * sendResetStreamDma while the frame transfers are still active, and
 	 * only then cancels them).
 	 */
-	avm_fpga_work_mode(dev, false);
+	if (avm_fpga_work_mode(dev, false))
+		avm_fpga_work_mode(dev, false);
 	avm_reset_stream_dma(dev);
 
 	/* Kill in-flight URBs, then wait for parser work to finish. */
@@ -844,9 +862,6 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 	INIT_LIST_HEAD(&dev->drain_list);
 	spin_unlock_irqrestore(&dev->urbs_lock, flags);
 
-	/* Parser stays reset until the next STREAMON. */
-	avm_fpga_work_mode(dev, false);
-
 	dev_dbg(&dev->udev->dev,
 		"stop: valid %d dropped %d corrupt %d padded %d resync %d\n",
 		atomic_read(&dev->parser.valid_frames),
@@ -859,6 +874,7 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 static int avm_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct avm_device *dev = vb2_get_drv_priv(q);
+	struct v4l2_pix_format pix;
 
 	/*
 	 * Snapshot the geometry the queued buffers were allocated against.
@@ -866,8 +882,9 @@ static int avm_start_streaming(struct vb2_queue *q, unsigned int count)
 	 * mismatched rasters can never reach the consumer even while
 	 * follow_source already moved dev->fmt to a new source mode.
 	 */
-	WRITE_ONCE(dev->qfmt_w, READ_ONCE(dev->fmt.width));
-	WRITE_ONCE(dev->qfmt_h, READ_ONCE(dev->fmt.height));
+	avm_get_format(dev, &pix);
+	WRITE_ONCE(dev->qfmt_w, pix.width);
+	WRITE_ONCE(dev->qfmt_h, pix.height);
 
 	return avm_pipeline_start(dev, true);
 }
@@ -908,16 +925,8 @@ int avm_video_register(struct avm_device *dev)
 	struct video_device *vdev = &dev->vdev;
 	int ret;
 
-	dev->fmt.width = 1920;
-	dev->fmt.height = 1080;
-	dev->fmt.pixelformat = V4L2_PIX_FMT_YUYV;
-	dev->fmt.field = V4L2_FIELD_NONE;
-	dev->fmt.bytesperline = 3840;
-	dev->fmt.sizeimage = 1920 * 1080 * 2;
-	dev->fmt.colorspace = V4L2_COLORSPACE_REC709;
-	dev->fmt.ycbcr_enc = V4L2_YCBCR_ENC_709;
-	dev->fmt.quantization = V4L2_QUANTIZATION_LIM_RANGE;
-	dev->fmt.xfer_func = V4L2_XFER_FUNC_709;
+	/* Set the default before publishing either capture node. */
+	avm_geom_pixfmt(&dev->fmt, 1920, 1080, 0xFF);
 	dev->req_w = dev->fmt.width;
 	dev->req_h = dev->fmt.height;
 	dev->qfmt_w = dev->fmt.width;

@@ -14,8 +14,8 @@
  *   - the payload is packed S16LE stereo at the HDMI audio clock.  The
  *     source's real rate comes from the Audio InfoFrame (read by the status
  *     poll and published in avm_signal.audio_rate); the sink advertises
- *     32/44.1/48 kHz and avm_audio_pcm_open() pins whichever the source
- *     sends, because the FPGA does not resample
+ *     the seven HDMI rates from 32 to 192 kHz. avm_audio_pcm_open() pins
+ *     the source rate because the FPGA does not resample
  *   - payload is followed by 0xAA5555AA padding until the next marker
  *
  * Sink model (snd-usb-audio style): the parser worker copies payload bytes
@@ -26,11 +26,9 @@
  * full period, so the PCM is marked non-atomic.
  *
  * Lifecycle: avm_audio_init() runs at probe (failure is non-fatal: video
- * still works without audio).  Registration is opt-in: the `avm_audio`
- * module param (default 0) gates the whole card - without it the module is
- * video-only, which is the previously stable state.  The struct is owned by
- * the snd_card (private_free), so a still-open arecord survives disconnect;
- * fini() only flags the card as dying and calls snd_card_free_when_closed().
+ * still works without audio).  Registration is enabled by default and can
+ * be disabled with avm_audio=0.  On disconnect fini() detaches the card from
+ * the device and defers freeing the card state until its files close.
  */
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -45,9 +43,6 @@
 /* the PCM device cannot register before the sound core is loaded */
 MODULE_SOFTDEP("pre: snd-pcm");
 
-/* Fallback rate: the FPGA forwards the HDMI audio clock untouched, so the
- * sink's real rate is whatever the source sends (see struct avm_signal). */
-#define AVM_AUDIO_RATE		AVM_AUDIO_RATE_DEFAULT
 #define AVM_AUDIO_RATE_MAX	192000	/* full HDMI receiver sink set */
 #define AVM_AUDIO_CHANNELS	2	/* S16LE interleaved stereo */
 #define AVM_AUDIO_RING_BYTES	(1u << 20) /* PCM buffer max: ~5.5 s @ 48k */
@@ -70,7 +65,9 @@ MODULE_PARM_DESC(avm_audio_id, "ALSA card id for the capture PCM");
  * detection survives the wrap-around.
  */
 struct avm_audio {
-	spinlock_t lock;		/* protects everything below */
+	/* Serializes close/trigger's device operations against fini. */
+	struct mutex dev_lock;
+	spinlock_t lock;		/* protects PCM state, dev and dying */
 	struct avm_device *dev;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
@@ -129,9 +126,8 @@ static const struct snd_pcm_hardware avm_audio_hw = {
  * drains at 48 kHz, the cyclic buffer overruns and capture latency steps
  * forward forever.
  */
-static u32 avm_audio_source_rate(struct avm_audio *a)
+static u32 avm_audio_source_rate(struct avm_device *dev)
 {
-	struct avm_device *dev = a->dev;
 	unsigned long flags;
 	u32 rate;
 
@@ -139,18 +135,7 @@ static u32 avm_audio_source_rate(struct avm_audio *a)
 	rate = dev->sig.audio_rate;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	switch (rate) {
-	case 32000:
-	case 44100:
-	case 48000:
-	case 88200:
-	case 96000:
-	case 176400:
-	case 192000:
-		return rate;
-	default:
-		return 0;
-	}
+	return avm_audio_rate_valid(rate) ? rate : 0;
 }
 
 static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
@@ -169,6 +154,7 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 		return -EBUSY;
 	}
 	a->substream = subs;
+	src_rate = avm_audio_source_rate(a->dev);
 	spin_unlock_irqrestore(&a->lock, flags);
 
 	subs->runtime->hw = avm_audio_hw;
@@ -178,7 +164,6 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 	 * play the stream at the wrong pitch (the userspace driver hit the
 	 * same thing and retunes its SDL stream; ISSUES.md section 12).
 	 */
-	src_rate = avm_audio_source_rate(a);
 	if (src_rate)
 		snd_pcm_hw_constraint_single(subs->runtime,
 					     SNDRV_PCM_HW_PARAM_RATE,
@@ -200,35 +185,39 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 static int avm_audio_pcm_close(struct snd_pcm_substream *subs)
 {
 	struct avm_audio *a = snd_pcm_substream_chip(subs);
-	struct avm_device *dev = a->dev;
+	struct avm_device *dev;
 	bool was_running;
 	unsigned long flags;
 
+	mutex_lock(&a->dev_lock);
 	spin_lock_irqsave(&a->lock, flags);
 	was_running = a->running;
+	dev = a->dying ? NULL : a->dev;
 	a->substream = NULL;
 	a->running = false;
 	spin_unlock_irqrestore(&a->lock, flags);
 
-	if (was_running) {
+	if (dev && was_running) {
 		mutex_lock(&dev->stream_lock);
 		avm_pipeline_stop(dev, false);
 		mutex_unlock(&dev->stream_lock);
 	}
+	mutex_unlock(&a->dev_lock);
 	return 0;
 }
 
 static int avm_audio_pcm_hw_params(struct snd_pcm_substream *subs,
 				  struct snd_pcm_hw_params *params)
 {
+	struct avm_audio *a = snd_pcm_substream_chip(subs);
 	unsigned int rate = params_rate(params);
 
+	if (READ_ONCE(a->dying))
+		return -ENODEV;
 	/* the hw constraints already pin these; belt and braces */
 	if (params_format(params) != SNDRV_PCM_FORMAT_S16_LE ||
 	    params_channels(params) != AVM_AUDIO_CHANNELS ||
-	    (rate != 32000 && rate != 44100 && rate != 48000 &&
-	     rate != 88200 && rate != 96000 && rate != 176400 &&
-	     rate != 192000))
+	    !avm_audio_rate_valid(rate))
 		return -EINVAL;
 	return 0;
 }
@@ -239,6 +228,10 @@ static int avm_audio_pcm_prepare(struct snd_pcm_substream *subs)
 	unsigned long flags;
 
 	spin_lock_irqsave(&a->lock, flags);
+	if (a->dying) {
+		spin_unlock_irqrestore(&a->lock, flags);
+		return -ENODEV;
+	}
 	a->base = 0;
 	spin_unlock_irqrestore(&a->lock, flags);
 	return 0;
@@ -247,17 +240,23 @@ static int avm_audio_pcm_prepare(struct snd_pcm_substream *subs)
 static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 {
 	struct avm_audio *a = snd_pcm_substream_chip(subs);
-	struct avm_device *dev = a->dev;
+	struct avm_device *dev;
 	unsigned long flags;
-	int ret;
+	int ret = 0;
 
+	mutex_lock(&a->dev_lock);
+	if (a->dying) {
+		ret = -ENODEV;
+		goto out;
+	}
+	dev = a->dev;
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		mutex_lock(&dev->stream_lock);
 		ret = avm_pipeline_start(dev, false);
 		mutex_unlock(&dev->stream_lock);
 		if (ret)
-			return ret;
+			break;
 
 		spin_lock_irqsave(&a->lock, flags);
 		/* start the capture window clean: drop anything that was
@@ -268,7 +267,7 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 			memset(subs->runtime->dma_area, 0,
 			       subs->runtime->dma_bytes);
 		spin_unlock_irqrestore(&a->lock, flags);
-		return 0;
+		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
@@ -279,22 +278,25 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 		mutex_lock(&dev->stream_lock);
 		avm_pipeline_stop(dev, false);
 		mutex_unlock(&dev->stream_lock);
-		return 0;
+		break;
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
 		mutex_lock(&dev->stream_lock);
 		ret = avm_pipeline_start(dev, false);
 		mutex_unlock(&dev->stream_lock);
 		if (ret)
-			return ret;
+			break;
 
 		spin_lock_irqsave(&a->lock, flags);
 		a->running = true;
 		spin_unlock_irqrestore(&a->lock, flags);
-		return 0;
+		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
+out:
+	mutex_unlock(&a->dev_lock);
+	return ret;
 }
 
 static snd_pcm_uframes_t avm_audio_pcm_pointer(struct snd_pcm_substream *subs)
@@ -305,7 +307,7 @@ static snd_pcm_uframes_t avm_audio_pcm_pointer(struct snd_pcm_substream *subs)
 	u32 pos, bsize;
 
 	/* frame_bits is only set once hw_params ran; nothing to report before */
-	if (!rt->frame_bits || !rt->buffer_size)
+	if (READ_ONCE(a->dying) || !rt->frame_bits || !rt->buffer_size)
 		return 0;
 	bsize = frames_to_bytes(rt, rt->buffer_size);
 	if (!bsize)
@@ -395,7 +397,7 @@ static bool avm_audio_muted(struct avm_device *dev)
 
 void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 {
-	struct avm_audio *a = READ_ONCE(dev->audio);
+	struct avm_audio *a = smp_load_acquire(&dev->audio);
 	struct snd_pcm_runtime *rt;
 	struct snd_pcm_substream *subs;
 	unsigned long flags;
@@ -409,7 +411,7 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 		return;
 
 	mute = avm_audio_muted(dev);
-	src_rate = avm_audio_source_rate(a);
+	src_rate = avm_audio_source_rate(dev);
 
 	spin_lock_irqsave(&a->lock, flags);
 	/* no consumer (never opened / stopped / dying): drop on the floor */
@@ -547,22 +549,16 @@ int avm_audio_init(struct avm_device *dev)
 	struct avm_audio *a;
 	int ret;
 
-	/*
-	 * Opt-in (default off).  The card registration used to run at every
-	 * probe and its PCM oopsed userspace on PREPARE (missing ops->prepare,
-	 * fixed above) - enough to take down the whole audio stack.  Until the
-	 * sink is verified on hardware the module stays video-only, exactly
-	 * the stable state it had before TODO-1, unless avm_audio=1 is passed.
-	 */
 	if (!avm_audio) {
 		dev_info(&dev->udev->dev,
-			 "ALSA capture PCM disabled (avm_audio=0); pass avm_audio=1 to opt in\n");
+			 "ALSA capture PCM disabled (avm_audio=0)\n");
 		return 0;
 	}
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;
+	mutex_init(&a->dev_lock);
 	spin_lock_init(&a->lock);
 	a->dev = dev;
 
@@ -600,9 +596,9 @@ int avm_audio_init(struct avm_device *dev)
 	if (ret < 0)
 		goto err_card;
 
-	WRITE_ONCE(dev->audio, a);
+	smp_store_release(&dev->audio, a);
 	dev_info(&dev->udev->dev,
-		 "ALSA capture PCM registered (S16LE stereo, source-paced 32/44.1/48 kHz)\n");
+		 "ALSA capture PCM registered (S16LE stereo, source-paced 32 to 192 kHz)\n");
 	return 0;
 
 err_card:
@@ -612,15 +608,25 @@ err_card:
 
 void avm_audio_fini(struct avm_device *dev)
 {
-	struct avm_audio *a = READ_ONCE(dev->audio);
+	struct avm_audio *a;
 	unsigned long flags;
 
+	/* The parser has stopped. Exclude VIDIOC_LOG_STATUS from card free. */
+	mutex_lock(&dev->stream_lock);
+	a = dev->audio;
+	WRITE_ONCE(dev->audio, NULL);
+	mutex_unlock(&dev->stream_lock);
 	if (!a)
 		return;
+
+	/* Wait out any PCM callback using dev before clearing its pointer. */
+	mutex_lock(&a->dev_lock);
 	spin_lock_irqsave(&a->lock, flags);
-	a->dying = true;	/* parser must stop pushing immediately */
+	WRITE_ONCE(a->dying, true);
+	a->running = false;
+	a->dev = NULL;
 	spin_unlock_irqrestore(&a->lock, flags);
-	WRITE_ONCE(dev->audio, NULL);
+	mutex_unlock(&a->dev_lock);
 
 	/* never block disconnect on a running arecord: free when closed */
 	snd_card_free_when_closed(a->card);
@@ -629,19 +635,20 @@ void avm_audio_fini(struct avm_device *dev)
 /* VIDIOC_LOG_STATUS telemetry: the drift and overrun numbers live here. */
 void avm_audio_log_status(struct avm_device *dev)
 {
-	struct avm_audio *a = READ_ONCE(dev->audio);
+	struct avm_audio *a = smp_load_acquire(&dev->audio);
 	unsigned long flags;
 	u64 produced, missed, overruns;
 	u32 measured_bps, app_rate = 0, src_rate;
 	bool running = false;
 
-	src_rate = a ? avm_audio_source_rate(a) : 0;
+	lockdep_assert_held(&dev->stream_lock);
 	if (!a) {
 		dev_info(&dev->udev->dev,
-			 "  Audio: not registered (avm_audio=0)\n");
+			 "  Audio: not registered\n");
 		return;
 	}
 
+	src_rate = avm_audio_source_rate(dev);
 	spin_lock_irqsave(&a->lock, flags);
 	produced = a->produced;
 	missed = a->missed;

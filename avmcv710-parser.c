@@ -32,11 +32,11 @@
 static const struct avm_mode avm_modes[] = {
 	{ 1920, 1080, 1036800, "1080p", false },
 	{ 1920, 1080,  518400, "1080i", true  },   /* field words */
-	{ 1280,  720,  460800, "720p ", false },
-	{  720,  576,  207360, "576p ", false },
-	{  720,  576,  103680, "576i ", true  },   /* field words */
-	{  720,  480,  172800, "480p ", false },
-	{  720,  480,   86400, "480i ", true  },   /* field words */
+	{ 1280,  720,  460800, "720p",  false },
+	{  720,  576,  207360, "576p",  false },
+	{  720,  576,  103680, "576i",  true  },   /* field words */
+	{  720,  480,  172800, "480p",  false },
+	{  720,  480,   86400, "480i",  true  },   /* field words */
 };
 
 /*
@@ -572,8 +572,7 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 			 * gate below keeps mismatched frames out until
 			 * the consumer reallocated.
 			 */
-			if (READ_ONCE(dev->follow_source))
-				avm_publish_geometry(dev, mode->w, mode->h);
+			avm_publish_geometry(dev, mode->w, mode->h);
 			/* tell consumers to re-negotiate the format */
 			avm_source_change(dev);
 			mode_w_changed = false;

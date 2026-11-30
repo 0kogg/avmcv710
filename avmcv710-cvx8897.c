@@ -22,7 +22,7 @@
 #include <linux/moduleparam.h>
 
 #include "avmcv710.h"
-#include "avmcv710-cvx8897.h"
+#include <avmcv710-cvx8897.h>
 
 /* PCA9539 GPIO expander (vendor CPCA9539A, 8-bit 0xE8).  CVX8897 uses port
  * 0: bit 4 = active-low reset, bit 3 = output enable.  Each pin's direction

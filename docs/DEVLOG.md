@@ -55,7 +55,7 @@ Built, awaiting user install/test:
 | Short/partial frame (re-lock) | kept, black-padded `0x80108010` | kept, black-padded (`AVM_PAD_WORD`) | ✅ (test pending) |
 | Res/fps change without restart | yes | yes (V4L2_EVENT_SOURCE_CHANGE) | ✅ |
 | "Video Input Frame Rate" 60/50/30/25 | CVX8897 | CVX8897, opt-in; menu = {native, native/2} only | ✅ |
-| Audio S16LE stereo @ 32/44.1/48 kHz | yes (PCM) | ALSA capture PCM (`avmcv710-audio.c`), opt-in `avm_audio=1`, sink pinned to the source rate from the Audio InfoFrame; standalone capture supported via refcounted pipeline | ✅ (hardware verified) |
+| Audio S16LE stereo | yes (PCM) | ALSA capture PCM enabled by default. Supports standalone capture and pins all seven HDMI rates from 32 to 192 kHz from the Audio InfoFrame. | 32/44.1/48 kHz hardware verified, higher rates pending |
 | No-signal overlay | yes (BMP splice) | 640x480 BMP (macOS rendition) composited at live geometry, RLE-stored (2026-10-16) | ✅ (test pending) |
 | Out-of-range overlay | yes | receiver-driven **and** non-native S_FMT request (`avm_req_mismatch`), 2026-10-16 | ✅ (test pending) |
 | Content-protection overlay | yes | compiled in (`aver_custom_content_protection.bmp`); trigger not wired (HDCP doc only) | 🟡 doc |
@@ -1156,7 +1156,8 @@ production cadence, so a wrong rate ran silently.
    kHz, rate_max 192000) and `avm_audio_source_rate()` adopts every rate the
    InfoFrame can report, so a >48 kHz source is pinned at its true rate
    (PipeWire resamples to the graph rate; raw ALSA clients must ask for the
-   real rate). This removes the "up to 48 kHz" divergence.
+   real rate). The receiver poll still capped the published rate at 48 kHz
+   until the 2026-11-30 fix below.
 2. Production-cadence telemetry: `avm_audio_push()` measures the actual
    payload byte rate once per second (`measured_bps`), the ground truth about
    the source audio clock, independent of the InfoFrame.
@@ -1176,3 +1177,21 @@ production cadence, so a wrong rate ran silently.
 (app Hz x 4); `overruns` must stay flat and `missed` must not grow during a
 long capture. Drift with those conditions healthy isolates the consumer side
 (OBS buffering), not the driver.
+
+### 2026-11-30 — disconnect, receiver rates, and fresh builds
+
+- Disconnect prevents new pipeline starts and drains the parser before
+  detaching ALSA. PCM callbacks finish using the USB device before its
+  pointer is cleared. ALSA frees the disconnected card after clients
+  close their files.
+- The receiver poll now publishes all seven HDMI Audio InfoFrame rates.
+  Failed reads and zero codes preserve the last valid rate.
+- A separate format mutex protects the V4L2 format snapshots without making
+  parser or status work take the streaming lock. The watchdog shares the
+  streaming lock with the STREAMON baseline reset.
+- Kbuild generates the overlay and converter headers from their source
+  inputs. DKMS stages both generators and their inputs for later rebuilds.
+
+Hardware checks pending. Unbind or unplug with a PCM open, then close it.
+With an 88.2, 96, 176.4 or 192 kHz source, check that the receiver reports its
+rate, that a new PCM open adopts it and that a missing InfoFrame preserves it.

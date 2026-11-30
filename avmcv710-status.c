@@ -32,7 +32,7 @@
 #include <linux/workqueue.h>
 
 #include "avmcv710.h"
-#include "avmcv710-bmp.h"
+#include <avmcv710-bmp.h>
 
 /* The work ticks every 33 ms (~30 Hz).  The ADV7604 poll runs every 30th
  * tick (1 Hz, the gentle cadence chosen to avoid wedging EP1); the overlay
@@ -110,14 +110,7 @@ static u32 avm_last_audio_rate(struct avm_device *dev)
 	rate = dev->sig.audio_rate;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	switch (rate) {
-	case 32000:
-	case 44100:
-	case 48000:
-		return rate;
-	default:
-		return AVM_AUDIO_RATE_DEFAULT;
-	}
+	return avm_audio_rate_valid(rate) ? rate : AVM_AUDIO_RATE_DEFAULT;
 }
 
 /*
@@ -132,8 +125,7 @@ static u32 avm_last_audio_rate(struct avm_device *dev)
  * byte 1 at 0x1D carries the sample-frequency code in bits 6:2 (1..7 = 32k,
  * 44.1k, 48k, 88.2k, 96k, 176.4k, 192k; 0 = refer to the stream header).
  * The FPGA forwards the HDMI audio clock untouched and the capture PCM
- * advertises up to 48 kHz, so a faster infoframe is reported but not adopted.
- * Any failure keeps the last known-good rate.
+ * supports all seven rates.  Any failure keeps the last known-good rate.
  */
 static u32 avm_poll_audio_rate(struct avm_device *dev, bool ready, u8 presence)
 {
@@ -154,15 +146,7 @@ static u32 avm_poll_audio_rate(struct avm_device *dev, bool ready, u8 presence)
 		return rate;
 
 	hz = aif_rate[(pb[1] >> 2) & 0x07];
-	if (!hz)
-		return rate;		/* 0 = refer to the stream header */
-	if (hz > 48000) {
-		dev_warn_once(&dev->udev->dev,
-			      "HDMI audio source is %u Hz; the capture PCM advertises up to 48 kHz\n",
-			      hz);
-		return AVM_AUDIO_RATE_DEFAULT;
-	}
-	return hz;
+	return hz ? hz : rate;		/* 0 = refer to the stream header */
 }
 
 static void avm_poll_signal(struct avm_device *dev)
@@ -330,12 +314,17 @@ static void avm_splash_tick(struct avm_device *dev)
 	if (req_w && req_h) {
 		target_w = req_w;
 		target_h = req_h;
-	} else if (dev->fmt.width && dev->fmt.height) {
-		target_w = dev->fmt.width;
-		target_h = dev->fmt.height;
 	} else {
-		target_w = live_w;
-		target_h = live_h;
+		struct v4l2_pix_format pix;
+
+		avm_get_format(dev, &pix);
+		if (pix.width && pix.height) {
+			target_w = pix.width;
+			target_h = pix.height;
+		} else {
+			target_w = live_w;
+			target_h = live_h;
+		}
 	}
 
 	spin_lock_irqsave(&dev->sig_lock, flags);

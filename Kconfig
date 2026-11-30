@@ -6,7 +6,8 @@
 
 config VIDEO_AVMCV710
 	tristate "AVerMedia ExtremeCap U3 (CV710) USB capture support"
-	depends on USB && VIDEO_DEV
+	depends on USB && VIDEO_DEV && SND
+	select SND_PCM
 	select VIDEOBUF2_VMALLOC
 	help
 	  Say Y here to enable support for the AVerMedia ExtremeCap U3
@@ -21,10 +22,8 @@ config VIDEO_AVMCV710
 
 	  This driver brings the hardware up by replaying the reverse
 	  engineered FX3/ADV7604 bootstrap sequence, then exposes a V4L2
-	  YUY2 capture device with automatic resolution detection.
+	  YUY2 capture device with automatic resolution detection and an
+	  ALSA PCM for embedded HDMI audio.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called avmcv710.
-
-if VIDEO_AVMCV710
-endif # VIDEO_AVMCV710
