@@ -76,9 +76,11 @@ everything here.
 Build out of tree against the running kernel's headers with GNU Make and
 Python 3. Keep the `cv710userspace` checkout beside this repo for its overlay
 bitmaps in `assets/` and converter tables in `tools/cvx8897/`. Set
-`AVM_INPUTS=/path/to/cv710userspace` if it lives elsewhere. The `Makefile`
-reads `$(KDIR)/.config` and sets `LLVM=1` when `CONFIG_CC_IS_CLANG=y`.
-The target kernel needs ALSA PCM support (`CONFIG_SND_PCM`).
+`avmcv710_inputs=/path/to/cv710userspace` if it lives elsewhere. GNU make
+uses `GNUmakefile` for the out-of-tree wrapper; `Makefile` is the minimal
+in-tree Kbuild fragment. The wrapper reads `$(KDIR)/.config` and sets
+`LLVM=1` when `CONFIG_CC_IS_CLANG=y`. The target kernel needs ALSA PCM
+support (`CONFIG_SND_PCM`).
 
 ```sh
 make
@@ -162,6 +164,10 @@ output mode first.
 | `avmcv710-bootstrap.h` | tracked, pre-parsed 871-command bootstrap table |
 | `avmcv710-bmp.h` | checked-in generated RLE standby overlays |
 | `avmcv710-cvx8897.h` | checked-in generated CVX8897 register tables |
+| `GNUmakefile` | out-of-tree / DKMS convenience wrapper |
+| `MAINTAINERS` | upstream MAINTAINERS entry (to be folded into the kernel tree) |
+| `Documentation/admin-guide/media/avmcv710.rst` | upstream documentation |
+| `UPSTREAMING.md` | upstream-readiness checklist |
 | `dkms.conf` | DKMS configuration for building `avmcv710.ko` through Kbuild |
 | `fix-driver.sh` | clean reload helper (closes OBS, checks `srcversion`, installs the tree build) |
 | `tools/gen_bootstrap.py` | generates `avmcv710-bootstrap.h` |

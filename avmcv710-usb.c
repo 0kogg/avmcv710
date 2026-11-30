@@ -3,12 +3,12 @@
  * USB probe / disconnect and URB streaming pipeline.
  *
  * Streaming model:
- *   - STREAMON (avm_start_streaming in video.c) allocates AVM_NUM_URBs URBs,
- *     each with an AVM_CHUNK_BYTES buffer (the FX3 FPGA DMA chunk size),
+ *   - STREAMON (avmcv710_start_streaming in video.c) allocates AVMCV710_NUM_URBs URBs,
+ *     each with an AVMCV710_CHUNK_BYTES buffer (the FX3 FPGA DMA chunk size),
  *     anchors them, then submits all.  FPGA work mode is armed and FX3
  *     stream DMA reset before the first read so the FIFO starts clean.
  *   - the URB completion callback runs in atomic context: it only chains
- *     the completed avm_urb onto dev->drain_list and schedules the parser
+ *     the completed avmcv710_urb onto dev->drain_list and schedules the parser
  *     workqueue.  Nothing else happens in interrupt context.
  *   - the workqueue (process context) drains the completed URBs into the
  *     framing parser, then resubmits them.  Resubmission is conditional on
@@ -30,17 +30,17 @@
  * pool.  Transient bulk errors recover well before this; a persistently
  * failing endpoint stops being resubmitted instead of spinning the worker.
  */
-#define AVM_URB_MAX_ERRORS	8
+#define AVMCV710_URB_MAX_ERRORS	8
 
 /*
  * The FX3 occasionally answers an EP1 read short/-EAGAIN in the first
  * milliseconds after enumeration; replaying the whole (idempotent) bootstrap is
  * the userspace driver's recovery, so allow a few attempts.
  */
-#define AVM_BOOT_ATTEMPTS	3
+#define AVMCV710_BOOT_ATTEMPTS	3
 
-static void avm_free_urbs(struct avm_device *dev);
-static void avm_watchdog(struct work_struct *work);
+static void avmcv710_free_urbs(struct avmcv710_device *dev);
+static void avmcv710_watchdog(struct work_struct *work);
 
 /*
  * Return every queued-but-unfilled buffer to vb2.
@@ -51,9 +51,9 @@ static void avm_watchdog(struct work_struct *work);
  * videobuf2-core.h).  Using ERROR there puts them on q->done_list and trips
  * WARN_ON(!list_empty(&q->done_list)) in vb2_start_streaming().
  */
-void avm_return_buffers(struct avm_device *dev, enum vb2_buffer_state state)
+void avmcv710_return_buffers(struct avmcv710_device *dev, enum vb2_buffer_state state)
 {
-	struct avm_buffer *buf, *tmp;
+	struct avmcv710_buffer *buf, *tmp;
 	unsigned long flags;
 	LIST_HEAD(bufq);
 
@@ -71,23 +71,23 @@ void avm_return_buffers(struct avm_device *dev, enum vb2_buffer_state state)
 /* Final teardown - called from the vdev release callback, i.e. only after
  * every open file handle on the video node has been closed.
  */
-void avm_usb_release(struct avm_device *dev)
+void avmcv710_usb_release(struct avmcv710_device *dev)
 {
-	avm_status_fini(dev);
-	avm_cvx8897_fini(dev);
+	avmcv710_status_fini(dev);
+	avmcv710_cvx8897_fini(dev);
 	destroy_workqueue(dev->wq);
-	avm_free_urbs(dev);
+	avmcv710_free_urbs(dev);
 }
 
 /* ------------------------------------------------------------------ */
 /* Parser workqueue                                                    */
 
-static void avm_parse_work(struct work_struct *work)
+static void avmcv710_parse_work(struct work_struct *work)
 {
-	struct avm_device *dev = container_of(work, struct avm_device,
+	struct avmcv710_device *dev = container_of(work, struct avmcv710_device,
 					      parse_work);
 	unsigned long flags;
-	struct avm_urb *u, *tmp;
+	struct avmcv710_urb *u, *tmp;
 	LIST_HEAD(batch);
 
 	spin_lock_irqsave(&dev->urbs_lock, flags);
@@ -113,9 +113,9 @@ static void avm_parse_work(struct work_struct *work)
 			if (u->err)
 				continue;
 			words = u->urb->actual_length / 4;
-			if (words > AVM_CHUNK_WORDS)
-				words = AVM_CHUNK_WORDS;
-			avm_parser_feed(dev, (u32 *)u->parse_buf, words);
+			if (words > AVMCV710_CHUNK_WORDS)
+				words = AVMCV710_CHUNK_WORDS;
+			avmcv710_parser_feed(dev, (u32 *)u->parse_buf, words);
 		}
 	}
 
@@ -140,13 +140,13 @@ static void avm_parse_work(struct work_struct *work)
 				dev_warn_ratelimited(&dev->udev->dev,
 					"video endpoint stalled (EPIPE); clearing halt\n");
 				usb_clear_halt(dev->udev,
-					       usb_rcvbulkpipe(dev->udev, AVM_EP_VIDEO_IN));
+					       usb_rcvbulkpipe(dev->udev, AVMCV710_EP_VIDEO_IN));
 			} else if (u->errors < 3) {
 				dev_warn_ratelimited(&dev->udev->dev,
 					"video URB status %d (error %u)\n",
 					u->urb->status, u->errors + 1);
 			}
-			if (++u->errors > AVM_URB_MAX_ERRORS) {
+			if (++u->errors > AVMCV710_URB_MAX_ERRORS) {
 				dev_warn_ratelimited(&dev->udev->dev,
 					"bulk URB failing repeatedly; retiring one URB\n");
 				continue;
@@ -160,7 +160,7 @@ static void avm_parse_work(struct work_struct *work)
 		ret = usb_submit_urb(u->urb, GFP_KERNEL);
 		if (ret == -EPIPE) {
 			usb_clear_halt(dev->udev,
-				       usb_rcvbulkpipe(dev->udev, AVM_EP_VIDEO_IN));
+				       usb_rcvbulkpipe(dev->udev, AVMCV710_EP_VIDEO_IN));
 			ret = usb_submit_urb(u->urb, GFP_KERNEL);
 		}
 		if (ret) {
@@ -179,10 +179,10 @@ static void avm_parse_work(struct work_struct *work)
  * cap).  A single transient bulk error must not silently shrink the URB
  * pool until the stream dies.
  */
-static void avm_urb_complete(struct urb *urb)
+static void avmcv710_urb_complete(struct urb *urb)
 {
-	struct avm_urb *u = urb->context;
-	struct avm_device *dev = u->dev;
+	struct avmcv710_urb *u = urb->context;
+	struct avmcv710_device *dev = u->dev;
 	unsigned long flags;
 
 	/* A completed EP 0x83 chunk means the FPGA produced data (even an
@@ -202,17 +202,17 @@ static void avm_urb_complete(struct urb *urb)
 /* ------------------------------------------------------------------ */
 /* probe / disconnect                                                  */
 
-static int avm_init_urbs(struct avm_device *dev)
+static int avmcv710_init_urbs(struct avmcv710_device *dev)
 {
 	int i;
 
-	for (i = 0; i < AVM_NUM_URBS; i++) {
-		struct avm_urb *u = &dev->urbs[i];
+	for (i = 0; i < AVMCV710_NUM_URBS; i++) {
+		struct avmcv710_urb *u = &dev->urbs[i];
 
 		u->dev = dev;
 		INIT_LIST_HEAD(&u->done);
 		/* 3 words of headroom for CV-01 marker re-merge in the parser */
-		u->parse_buf = kmalloc(AVM_CHUNK_BYTES + 3 * sizeof(u32),
+		u->parse_buf = kmalloc(AVMCV710_CHUNK_BYTES + 3 * sizeof(u32),
 				       GFP_KERNEL);
 		if (!u->parse_buf)
 			goto fail;
@@ -223,9 +223,9 @@ static int avm_init_urbs(struct avm_device *dev)
 			goto fail;
 
 		usb_fill_bulk_urb(u->urb, dev->udev,
-				  usb_rcvbulkpipe(dev->udev, AVM_EP_VIDEO_IN),
-				  u->transfer, AVM_CHUNK_BYTES,
-				  avm_urb_complete, u);
+				  usb_rcvbulkpipe(dev->udev, AVMCV710_EP_VIDEO_IN),
+				  u->transfer, AVMCV710_CHUNK_BYTES,
+				  avmcv710_urb_complete, u);
 	}
 	return 0;
 
@@ -236,7 +236,7 @@ fail:
 	 * parse_buf on the heap forever.
 	 */
 	for (; i >= 0; i--) {
-		struct avm_urb *u = &dev->urbs[i];
+		struct avmcv710_urb *u = &dev->urbs[i];
 
 		usb_free_urb(u->urb);
 		u->urb = NULL;
@@ -247,12 +247,12 @@ fail:
 	return -ENOMEM;
 }
 
-static void avm_free_urbs(struct avm_device *dev)
+static void avmcv710_free_urbs(struct avmcv710_device *dev)
 {
 	int i;
 
-	for (i = 0; i < AVM_NUM_URBS; i++) {
-		struct avm_urb *u = &dev->urbs[i];
+	for (i = 0; i < AVMCV710_NUM_URBS; i++) {
+		struct avmcv710_urb *u = &dev->urbs[i];
 
 		usb_free_urb(u->urb);
 		u->urb = NULL;
@@ -262,11 +262,11 @@ static void avm_free_urbs(struct avm_device *dev)
 	}
 }
 
-static int avm_usb_probe(struct usb_interface *intf,
+static int avmcv710_usb_probe(struct usb_interface *intf,
 			 const struct usb_device_id *id)
 {
 	struct usb_device *udev = interface_to_usbdev(intf);
-	struct avm_device *dev;
+	struct avmcv710_device *dev;
 	unsigned int attempt;
 	int ret;
 
@@ -287,14 +287,14 @@ static int avm_usb_probe(struct usb_interface *intf,
 	INIT_LIST_HEAD(&dev->vb_bufs);
 	init_usb_anchor(&dev->urb_anchor);
 
-	dev->parser.frame = kvzalloc(AVM_FRAME_BPF, GFP_KERNEL);
-	dev->parser.weave = kvzalloc(AVM_FRAME_BPF, GFP_KERNEL);
+	dev->parser.frame = kvzalloc(AVMCV710_FRAME_BPF, GFP_KERNEL);
+	dev->parser.weave = kvzalloc(AVMCV710_FRAME_BPF, GFP_KERNEL);
 	if (!dev->parser.frame || !dev->parser.weave) {
 		ret = -ENOMEM;
 		goto err_free;
 	}
 
-	ret = avm_init_urbs(dev);
+	ret = avmcv710_init_urbs(dev);
 	if (ret)
 		goto err_free;
 
@@ -307,9 +307,9 @@ static int avm_usb_probe(struct usb_interface *intf,
 		ret = -ENOMEM;
 		goto err_urbs;
 	}
-	INIT_WORK(&dev->parse_work, avm_parse_work);
+	INIT_WORK(&dev->parse_work, avmcv710_parse_work);
 
-	ret = avm_cvx8897_init(dev);
+	ret = avmcv710_cvx8897_init(dev);
 	if (ret)
 		goto err_wq;
 
@@ -328,7 +328,7 @@ static int avm_usb_probe(struct usb_interface *intf,
 	 */
 	msleep(100);
 
-	for (attempt = 0; attempt < AVM_BOOT_ATTEMPTS; attempt++) {
+	for (attempt = 0; attempt < AVMCV710_BOOT_ATTEMPTS; attempt++) {
 		/*
 		 * Every attempt first drains any unread EP1 reply byte left by
 		 * the previous session (a cheap 20 ms read).  Only the recovery
@@ -337,29 +337,29 @@ static int avm_usb_probe(struct usb_interface *intf,
 		 * path and drain again after it.
 		 */
 		if (attempt) {
-			avm_ep1_drain(dev);
-			usb_clear_halt(udev, usb_rcvbulkpipe(udev, AVM_EP_CTRL_IN));
-			usb_clear_halt(udev, usb_sndbulkpipe(udev, AVM_EP_CTRL_OUT));
+			avmcv710_ep1_drain(dev);
+			usb_clear_halt(udev, usb_rcvbulkpipe(udev, AVMCV710_EP_CTRL_IN));
+			usb_clear_halt(udev, usb_sndbulkpipe(udev, AVMCV710_EP_CTRL_OUT));
 		}
-		avm_ep1_drain(dev);
+		avmcv710_ep1_drain(dev);
 
-		avm_fpga_work_mode(dev, false);
-		avm_reset_stream_dma(dev);
+		avmcv710_fpga_work_mode(dev, false);
+		avmcv710_reset_stream_dma(dev);
 
-		ret = avm_bootstrap(dev);
+		ret = avmcv710_bootstrap(dev);
 		if (!ret)
 			break;
 		dev_warn(&udev->dev, "bootstrap attempt %u/%u failed: %d\n",
-			 attempt + 1, AVM_BOOT_ATTEMPTS, ret);
+			 attempt + 1, AVMCV710_BOOT_ATTEMPTS, ret);
 		msleep(100);
 	}
 	if (ret) {
 		dev_err(&udev->dev, "bootstrap failed: %d\n", ret);
 		goto err_wq;
 	}
-	avm_fpga_work_mode(dev, false);
-	avm_reset_stream_dma(dev);
-	avm_parser_reset(dev);
+	avmcv710_fpga_work_mode(dev, false);
+	avmcv710_reset_stream_dma(dev);
+	avmcv710_parser_reset(dev);
 
 	/*
 	 * ADV7604 status snapshot.  This only initializes the receiver
@@ -367,7 +367,7 @@ static int avm_usb_probe(struct usb_interface *intf,
 	 * so no receiver I2C is issued until frames are actually being
 	 * captured.
 	 */
-	ret = avm_status_init(dev);
+	ret = avmcv710_status_init(dev);
 	if (ret)
 		goto err_wq;
 
@@ -375,13 +375,13 @@ static int avm_usb_probe(struct usb_interface *intf,
 	 * below, once all failure paths are gone), cancelled on disconnect.
 	 */
 	atomic64_set(&dev->urb_chunks, 0);
-	INIT_DELAYED_WORK(&dev->watch_work, avm_watchdog);
+	INIT_DELAYED_WORK(&dev->watch_work, avmcv710_watchdog);
 
-	ret = avm_video_register(dev);
+	ret = avmcv710_video_register(dev);
 	if (ret)
 		goto err_wq;
 
-	ret = avm_audio_init(dev);
+	ret = avmcv710_audio_init(dev);
 	if (ret)
 		dev_warn(&udev->dev,
 			 "ALSA capture unavailable, video-only (%d)\n", ret);
@@ -394,16 +394,16 @@ static int avm_usb_probe(struct usb_interface *intf,
 
 	dev_info(&udev->dev,
 		 "AVerMedia ExtremeCap U3 (CV710) ready, %u x %u byte URBs\n",
-		 AVM_NUM_URBS, AVM_CHUNK_BYTES);
+		 AVMCV710_NUM_URBS, AVMCV710_CHUNK_BYTES);
 	queue_delayed_work(system_dfl_wq, &dev->watch_work, 5 * HZ);
 	return 0;
 
 err_wq:
-	avm_status_fini(dev);
-	avm_cvx8897_fini(dev);
+	avmcv710_status_fini(dev);
+	avmcv710_cvx8897_fini(dev);
 	destroy_workqueue(dev->wq);
 err_urbs:
-	avm_free_urbs(dev);
+	avmcv710_free_urbs(dev);
 err_free:
 	kvfree(dev->parser.frame);
 	kvfree(dev->parser.weave);
@@ -425,9 +425,9 @@ MODULE_PARM_DESC(auto_reset,
  * and no endpoint halt to report.  One warn when the silence starts, one
  * info when data resumes.
  */
-static void avm_watchdog(struct work_struct *work)
+static void avmcv710_watchdog(struct work_struct *work)
 {
-	struct avm_device *dev = container_of(work, struct avm_device,
+	struct avmcv710_device *dev = container_of(work, struct avmcv710_device,
 					      watch_work.work);
 	u64 chunks;
 
@@ -470,9 +470,9 @@ static void avm_watchdog(struct work_struct *work)
 	queue_delayed_work(system_dfl_wq, &dev->watch_work, 5 * HZ);
 }
 
-static void avm_usb_disconnect(struct usb_interface *intf)
+static void avmcv710_usb_disconnect(struct usb_interface *intf)
 {
-	struct avm_device *dev = usb_get_intfdata(intf);
+	struct avmcv710_device *dev = usb_get_intfdata(intf);
 	bool was_streaming;
 
 	if (!dev)
@@ -494,7 +494,7 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	mutex_unlock(&dev->stream_lock);
 
 	/* Stop the receiver telemetry poll before tearing down URBs */
-	avm_status_stop(dev);
+	avmcv710_status_stop(dev);
 
 	/*
 	 * If a consumer was actively streaming across a soft unbind, park the
@@ -503,12 +503,12 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	 * Killing URBs while the FPGA is actively transmitting leaves the FX3
 	 * mid-DMA with nowhere to drain, wedging EP1 and causing all future
 	 * bootstrap/control commands to timeout (-110) on subsequent probes.
-	 * When not streaming, avm_stop_streaming() (or probe()) already parked
+	 * When not streaming, avmcv710_stop_streaming() (or probe()) already parked
 	 * the pipeline; when physically unplugged, endpoints are already gone.
 	 */
 	if (was_streaming && dev->udev->state != USB_STATE_NOTATTACHED) {
-		avm_fpga_work_mode(dev, false);
-		avm_reset_stream_dma(dev);
+		avmcv710_fpga_work_mode(dev, false);
+		avmcv710_reset_stream_dma(dev);
 	}
 
 	usb_kill_anchored_urbs(&dev->urb_anchor);
@@ -526,7 +526,7 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	 * parser flush above drains audio pushes.  A still-open PCM defers
 	 * the card free and holds the module until the client closes it.
 	 */
-	avm_audio_fini(dev);
+	avmcv710_audio_fini(dev);
 
 	/*
 	 * Unregistering the video device does not stop the vb2 queue, so a
@@ -543,21 +543,21 @@ static void avm_usb_disconnect(struct usb_interface *intf)
 	video_unregister_device(&dev->vdev);
 }
 
-static const struct usb_device_id avm_usb_ids[] = {
-	{ USB_DEVICE(AVM_USB_VID, AVM_USB_PID) },
+static const struct usb_device_id avmcv710_usb_ids[] = {
+	{ USB_DEVICE(AVMCV710_USB_VID, AVMCV710_USB_PID) },
 	{ },
 };
-MODULE_DEVICE_TABLE(usb, avm_usb_ids);
+MODULE_DEVICE_TABLE(usb, avmcv710_usb_ids);
 
-static struct usb_driver avm_usb_driver = {
+static struct usb_driver avmcv710_usb_driver = {
 	.name		= "avmcv710",
-	.probe		= avm_usb_probe,
-	.disconnect	= avm_usb_disconnect,
-	.id_table	= avm_usb_ids,
+	.probe		= avmcv710_usb_probe,
+	.disconnect	= avmcv710_usb_disconnect,
+	.id_table	= avmcv710_usb_ids,
 	.soft_unbind	= 1,
 };
 
-module_usb_driver(avm_usb_driver);
+module_usb_driver(avmcv710_usb_driver);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("merkalev <merkalev@users.noreply.github.com>");
 MODULE_DESCRIPTION("AVerMedia ExtremeCap U3 (CV710) capture - FX3 + ADV7604 + ECP3");

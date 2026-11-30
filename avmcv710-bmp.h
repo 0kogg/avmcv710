@@ -7,15 +7,15 @@
  * when the input is absent, out of range or encrypted, matching
  * the behavior of the official Windows/macOS driver.
  */
-#ifndef AVM_CV710_BMP_H
-#define AVM_CV710_BMP_H
+#ifndef AVMCV710_CV710_BMP_H
+#define AVMCV710_CV710_BMP_H
 
-#define AVM_BMP_W		640u
-#define AVM_BMP_H		480u
-#define AVM_BMP_WORDS		(640u * 480u / 2u)
+#define AVMCV710_BMP_W		640u
+#define AVMCV710_BMP_H		480u
+#define AVMCV710_BMP_WORDS		(640u * 480u / 2u)
 
-#define AVM_BMP_NO_SIGNAL_RUNS	12927u
-static const u32 avm_bmp_no_signal_rle[25854] = {
+#define AVMCV710_BMP_NO_SIGNAL_RUNS	12927u
+static const u32 avmcv710_bmp_no_signal_rle[25854] = {
 	/* value, count */
 	0x80108010, 56351, 0x80548016, 1, 0x809E8088, 1, 0x80A080A0, 9,
 	0x80A180A0, 1, 0x80A180A1, 8, 0x80A280A1, 1, 0x80A280A2, 7,
@@ -3251,8 +3251,8 @@ static const u32 avm_bmp_no_signal_rle[25854] = {
 	0x81107F11, 1, 0x80107F10, 1, 0x80108010, 48669,
 };
 
-#define AVM_BMP_OUT_OF_RANGE_RUNS	10229u
-static const u32 avm_bmp_out_of_range_rle[20458] = {
+#define AVMCV710_BMP_OUT_OF_RANGE_RUNS	10229u
+static const u32 avmcv710_bmp_out_of_range_rle[20458] = {
 	/* value, count */
 	0x80108010, 62111, 0x80548016, 1, 0x809E8088, 1, 0x80A080A0, 7,
 	0x80A180A0, 1, 0x80A180A1, 8, 0x80A280A1, 1, 0x80A280A2, 8,
@@ -5814,8 +5814,8 @@ static const u32 avm_bmp_out_of_range_rle[20458] = {
 	0x80108010, 54429,
 };
 
-#define AVM_BMP_HDCP_RUNS	10080u
-static const u32 avm_bmp_hdcp_rle[20160] = {
+#define AVMCV710_BMP_HDCP_RUNS	10080u
+static const u32 avmcv710_bmp_hdcp_rle[20160] = {
 	/* value, count */
 	0x80108010, 62111, 0x80548016, 1, 0x809E8088, 1, 0x80A080A0, 7,
 	0x80A180A0, 1, 0x80A180A1, 8, 0x80A280A1, 1, 0x80A280A2, 8,
@@ -8339,8 +8339,8 @@ static const u32 avm_bmp_hdcp_rle[20160] = {
 	0x81117F11, 2, 0x81107F11, 1, 0x80107F10, 1, 0x80108010, 54429,
 };
 
-#define AVM_BMP_CONTENT_PROTECTION_RUNS	10080u
-static const u32 avm_bmp_content_protection_rle[20160] = {
+#define AVMCV710_BMP_CONTENT_PROTECTION_RUNS	10080u
+static const u32 avmcv710_bmp_content_protection_rle[20160] = {
 	/* value, count */
 	0x80108010, 62111, 0x80548016, 1, 0x809E8088, 1, 0x80A080A0, 7,
 	0x80A180A0, 1, 0x80A180A1, 8, 0x80A280A1, 1, 0x80A280A2, 8,
@@ -10865,4 +10865,4 @@ static const u32 avm_bmp_content_protection_rle[20160] = {
 };
 
 /* 43316 runs total; decoded size 2457600 bytes */
-#endif /* AVM_CV710_BMP_H */
+#endif /* AVMCV710_CV710_BMP_H */

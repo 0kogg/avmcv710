@@ -14,7 +14,7 @@
  *
  * Transport: the converter is at 7-bit I2C 0x18 and its reset / output-enable
  * lines hang off a PCA9539 GPIO expander at 7-bit I2C 0x74, both behind the
- * FX3 EP1 bridge (avm_i2c_read_block / avm_i2c_write).  Mirrors
+ * FX3 EP1 bridge (avmcv710_i2c_read_block / avmcv710_i2c_write).  Mirrors
  * UsbStream::cvx8897SetModeImpl / pca9539SetGpio / cvx8897SetAllOutputModeBits.
  */
 #include <linux/delay.h>
@@ -29,57 +29,57 @@
  * lives in the config register (0x06/0x07, 1 = input) and its level in the
  * output register (0x02/0x03).
  */
-#define AVM_PCA9539_ADDR	0x74
-#define AVM_PCA9539_REG_OUT0	0x02
-#define AVM_PCA9539_REG_CFG0	0x06
-#define AVM_PCA9539_PIN_RESET	4
-#define AVM_PCA9539_PIN_ENABLE	3
+#define AVMCV710_PCA9539_ADDR	0x74
+#define AVMCV710_PCA9539_REG_OUT0	0x02
+#define AVMCV710_PCA9539_REG_CFG0	0x06
+#define AVMCV710_PCA9539_PIN_RESET	4
+#define AVMCV710_PCA9539_PIN_ENABLE	3
 
 /* Vendor HWReset(): reset high, 1 s, low, 1 s, high, 1 s. */
-#define AVM_CVX_RESET_DELAY_MS	1000
+#define AVMCV710_CVX_RESET_DELAY_MS	1000
 
 /* CVX8897::SetAllOutputMode() registers. */
-#define AVM_CVX_REG_OUT_MODE0	0x8a	/* bit 1 */
-#define AVM_CVX_REG_OUT_MODE1	0x0d	/* bit 7 */
+#define AVMCV710_CVX_REG_OUT_MODE0	0x8a	/* bit 1 */
+#define AVMCV710_CVX_REG_OUT_MODE1	0x0d	/* bit 7 */
 
-static int avm_pca9539_set_gpio(struct avm_device *dev, u8 pin, bool value)
+static int avmcv710_pca9539_set_gpio(struct avmcv710_device *dev, u8 pin, bool value)
 {
 	const u8 bit = BIT(pin & 7);
 	u8 cfg, out;
 
-	if (avm_i2c_read_block(dev, AVM_PCA9539_ADDR, AVM_PCA9539_REG_CFG0,
+	if (avmcv710_i2c_read_block(dev, AVMCV710_PCA9539_ADDR, AVMCV710_PCA9539_REG_CFG0,
 			       &cfg, 1))
 		return -EIO;
 	cfg = (cfg & ~bit);		/* direction: output */
-	if (avm_i2c_write(dev, AVM_PCA9539_ADDR, AVM_PCA9539_REG_CFG0, cfg))
+	if (avmcv710_i2c_write(dev, AVMCV710_PCA9539_ADDR, AVMCV710_PCA9539_REG_CFG0, cfg))
 		return -EIO;
 
-	if (avm_i2c_read_block(dev, AVM_PCA9539_ADDR, AVM_PCA9539_REG_OUT0,
+	if (avmcv710_i2c_read_block(dev, AVMCV710_PCA9539_ADDR, AVMCV710_PCA9539_REG_OUT0,
 			       &out, 1))
 		return -EIO;
 	if (value)
 		out |= bit;
 	else
 		out &= ~bit;
-	return avm_i2c_write(dev, AVM_PCA9539_ADDR, AVM_PCA9539_REG_OUT0, out);
+	return avmcv710_i2c_write(dev, AVMCV710_PCA9539_ADDR, AVMCV710_PCA9539_REG_OUT0, out);
 }
 
-static int avm_cvx_set_all_output_mode_bits(struct avm_device *dev, bool set)
+static int avmcv710_cvx_set_all_output_mode_bits(struct avmcv710_device *dev, bool set)
 {
 	u8 v;
 
-	if (avm_i2c_read_block(dev, AVM_CVX_I2C_ADDR, AVM_CVX_REG_OUT_MODE0,
+	if (avmcv710_i2c_read_block(dev, AVMCV710_CVX_I2C_ADDR, AVMCV710_CVX_REG_OUT_MODE0,
 			       &v, 1))
 		return -EIO;
 	v = set ? (v | 0x02) : (v & ~0x02);
-	if (avm_i2c_write(dev, AVM_CVX_I2C_ADDR, AVM_CVX_REG_OUT_MODE0, v))
+	if (avmcv710_i2c_write(dev, AVMCV710_CVX_I2C_ADDR, AVMCV710_CVX_REG_OUT_MODE0, v))
 		return -EIO;
 
-	if (avm_i2c_read_block(dev, AVM_CVX_I2C_ADDR, AVM_CVX_REG_OUT_MODE1,
+	if (avmcv710_i2c_read_block(dev, AVMCV710_CVX_I2C_ADDR, AVMCV710_CVX_REG_OUT_MODE1,
 			       &v, 1))
 		return -EIO;
 	v = set ? (v | 0x80) : (v & ~0x80);
-	return avm_i2c_write(dev, AVM_CVX_I2C_ADDR, AVM_CVX_REG_OUT_MODE1, v);
+	return avmcv710_i2c_write(dev, AVMCV710_CVX_I2C_ADDR, AVMCV710_CVX_REG_OUT_MODE1, v);
 }
 
 /*
@@ -88,49 +88,49 @@ static int avm_cvx_set_all_output_mode_bits(struct avm_device *dev, bool set)
  * the output-enable line.  Sleeps ~3 s, so callers must be in process context
  * and must not hold a lock the streaming path needs.
  */
-int avm_cvx8897_set_mode(struct avm_device *dev, bool converted)
+int avmcv710_cvx8897_set_mode(struct avmcv710_device *dev, bool converted)
 {
 	int ret;
 
-	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true))
+	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true))
 		return -EIO;
-	msleep(AVM_CVX_RESET_DELAY_MS);
+	msleep(AVMCV710_CVX_RESET_DELAY_MS);
 	if (!READ_ONCE(dev->streaming))
 		return -ECANCELED;
-	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, false))
+	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, false))
 		return -EIO;
-	msleep(AVM_CVX_RESET_DELAY_MS);
+	msleep(AVMCV710_CVX_RESET_DELAY_MS);
 	if (!READ_ONCE(dev->streaming)) {
 		/* Never leave the converter held in reset on cancellation.
 		 * The pin is active low and a later native-mode request may
 		 * skip hardware restoration when cvx_prog_half is false.
 		 */
-		(void)avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true);
+		(void)avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true);
 		return -ECANCELED;
 	}
-	if (avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true))
+	if (avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_RESET, true))
 		return -EIO;
-	msleep(AVM_CVX_RESET_DELAY_MS);
+	msleep(AVMCV710_CVX_RESET_DELAY_MS);
 	if (!READ_ONCE(dev->streaming))
 		return -ECANCELED;
 
-	ret = avm_cvx_set_all_output_mode_bits(dev, !converted);
+	ret = avmcv710_cvx_set_all_output_mode_bits(dev, !converted);
 	if (ret)
 		return ret;
-	return avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_ENABLE, converted);
+	return avmcv710_pca9539_set_gpio(dev, AVMCV710_PCA9539_PIN_ENABLE, converted);
 }
 
 /* Upload one full register image: 251 writes of {reg_order[i], values[i]}. */
-int avm_cvx8897_apply(struct avm_device *dev, const u8 *values)
+int avmcv710_cvx8897_apply(struct avmcv710_device *dev, const u8 *values)
 {
 	unsigned int i;
 	int failures = 0;
 
-	for (i = 0; i < AVM_CVX_REG_COUNT; i++) {
+	for (i = 0; i < AVMCV710_CVX_REG_COUNT; i++) {
 		if (!READ_ONCE(dev->streaming))
 			return -ECANCELED;
-		if (avm_i2c_write(dev, AVM_CVX_I2C_ADDR,
-				  avm_cvx_reg_order[i], values[i]))
+		if (avmcv710_i2c_write(dev, AVMCV710_CVX_I2C_ADDR,
+				  avmcv710_cvx_reg_order[i], values[i]))
 			failures++;
 	}
 	return failures;
@@ -144,7 +144,7 @@ int avm_cvx8897_apply(struct avm_device *dev, const u8 *values)
  *
  * `fps` must be the *input* rate, not the delivered one.
  */
-const u8 *avm_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb, bool interlaced)
+const u8 *avmcv710_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb, bool interlaced)
 {
 	const bool fifty = fps >= 45 && fps < 55;
 	const bool sixty = fps >= 55 && fps < 66;
@@ -153,35 +153,35 @@ const u8 *avm_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb, bool interlaced
 		return NULL;
 
 	if (w == 1920 && h == 1080)
-		return fifty ? avm_cvx_1920_1080_50P_422_To_1920_1080_25P_422
-			     : avm_cvx_1920_1080_60P_422_To_1920_1080_30P_422;
+		return fifty ? avmcv710_cvx_1920_1080_50P_422_To_1920_1080_25P_422
+			     : avmcv710_cvx_1920_1080_60P_422_To_1920_1080_30P_422;
 
 	if (w == 1280 && h == 720) {
 		if (fifty)
-			return avm_cvx_1280_720_50P_422_To_1280_720_25P_422;
-		return rgb ? avm_cvx_1280_720_60P_RGB_To_1280_720_30P_RGB
-			   : avm_cvx_1280_720_60P_422_To_1280_720_30P_422;
+			return avmcv710_cvx_1280_720_50P_422_To_1280_720_25P_422;
+		return rgb ? avmcv710_cvx_1280_720_60P_RGB_To_1280_720_30P_RGB
+			   : avmcv710_cvx_1280_720_60P_422_To_1280_720_30P_422;
 	}
 
 	/* The remaining registered modes only have 60->30 tables. */
 	if (!sixty)
 		return NULL;
 	if ((w == 1360 || w == 1366) && h == 768)
-		return avm_cvx_1360_768_60P_422_To_1360_768_30P_422;
+		return avmcv710_cvx_1360_768_60P_422_To_1360_768_30P_422;
 	if (w == 1680 && h == 1050)
-		return avm_cvx_1680_1050_60P_422_To_1680_1050_30P_422;
+		return avmcv710_cvx_1680_1050_60P_422_To_1680_1050_30P_422;
 	if (w == 1440 && h == 900)
-		return avm_cvx_1440_900_60P_422_To_1440_900_30P_422;
+		return avmcv710_cvx_1440_900_60P_422_To_1440_900_30P_422;
 	if (w == 1280 && h == 1024)
-		return avm_cvx_1280_1024_60P_422_To_1280_1024_30P_422;
+		return avmcv710_cvx_1280_1024_60P_422_To_1280_1024_30P_422;
 	if (w == 1280 && h == 800)
-		return avm_cvx_1280_800_60P_422_To_1280_800_30P_422;
+		return avmcv710_cvx_1280_800_60P_422_To_1280_800_30P_422;
 	if (w == 1280 && h == 768)
-		return avm_cvx_1280_768_60P_422_To_1280_768_30P_422;
+		return avmcv710_cvx_1280_768_60P_422_To_1280_768_30P_422;
 	if (w == 1024 && h == 768)
-		return avm_cvx_1024_768_60P_422_To_1024_768_30P_422;
+		return avmcv710_cvx_1024_768_60P_422_To_1024_768_30P_422;
 	if (w == 800 && h == 600)
-		return avm_cvx_800_600_60P_422_To_800_600_30P_422;
+		return avmcv710_cvx_800_600_60P_422_To_800_600_30P_422;
 
 	return NULL;
 }
@@ -199,15 +199,15 @@ module_param(cvx8897, int, 0644);
 MODULE_PARM_DESC(cvx8897,
 	"CVX8897 frame-rate conversion: 1=on (default), 0=off");
 
-bool avm_cvx8897_enabled(void)
+bool avmcv710_cvx8897_enabled(void)
 {
 	return cvx8897 != 0;
 }
 
-static void avm_cvx_work(struct work_struct *work)
+static void avmcv710_cvx_work(struct work_struct *work)
 {
-	struct avm_device *dev = container_of(work, struct avm_device, cvx_work);
-	struct avm_parser *p = &dev->parser;
+	struct avmcv710_device *dev = container_of(work, struct avmcv710_device, cvx_work);
+	struct avmcv710_parser *p = &dev->parser;
 	const u8 *table;
 	u32 w, h, in_fps, req, serial;
 	bool interlaced, want_half, rgb = false;
@@ -258,7 +258,7 @@ static void avm_cvx_work(struct work_struct *work)
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	table = want_half ?
-		avm_cvx8897_half_rate(w, h, in_fps, rgb, interlaced) : NULL;
+		avmcv710_cvx8897_half_rate(w, h, in_fps, rgb, interlaced) : NULL;
 	if (!table)
 		want_half = false;
 
@@ -267,14 +267,14 @@ static void avm_cvx_work(struct work_struct *work)
 			return;		/* already programmed for this input */
 		dev_info(&dev->udev->dev, "cvx8897: halving %ux%u@%u\n",
 			 w, h, in_fps);
-		ret = avm_cvx8897_set_mode(dev, true);
+		ret = avmcv710_cvx8897_set_mode(dev, true);
 		if (ret) {
 			dev_warn_ratelimited(&dev->udev->dev,
 					"cvx8897: SetMode(half) failed: %d\n",
 					ret);
 			return;
 		}
-		failures = avm_cvx8897_apply(dev, table);
+		failures = avmcv710_cvx8897_apply(dev, table);
 		if (failures) {
 			/* A partially uploaded table is not a successfully
 			 * programmed mode; keep the cache unknown so the next
@@ -283,7 +283,7 @@ static void avm_cvx_work(struct work_struct *work)
 			dev->cvx_prog_half = false;
 			dev_warn_ratelimited(&dev->udev->dev,
 					"cvx8897: %d/%u writes failed\n",
-					failures, AVM_CVX_REG_COUNT);
+					failures, AVMCV710_CVX_REG_COUNT);
 		} else {
 			dev->cvx_prog_half = true;
 			dev->cvx_prog_serial = serial;
@@ -298,7 +298,7 @@ static void avm_cvx_work(struct work_struct *work)
 		return;
 	dev_info(&dev->udev->dev, "cvx8897: restoring native %ux%u@%u\n",
 		 w, h, in_fps);
-	ret = avm_cvx8897_set_mode(dev, false);
+	ret = avmcv710_cvx8897_set_mode(dev, false);
 	if (!ret) {
 		dev->cvx_prog_half = false;
 		dev->cvx_prog_serial = serial;
@@ -308,31 +308,31 @@ static void avm_cvx_work(struct work_struct *work)
 	}
 }
 
-void avm_cvx8897_kick(struct avm_device *dev)
+void avmcv710_cvx8897_kick(struct avmcv710_device *dev)
 {
 	if (!dev->cvx_wq)
 		return;
 	queue_work(dev->cvx_wq, &dev->cvx_work);
 }
 
-void avm_cvx8897_request_fps(struct avm_device *dev, u32 fps)
+void avmcv710_cvx8897_request_fps(struct avmcv710_device *dev, u32 fps)
 {
 	if (fps > 240)
 		fps = 0;		/* bogus: treat as "not requested" */
 	WRITE_ONCE(dev->cvx_req_fps, fps);
-	avm_cvx8897_kick(dev);
+	avmcv710_cvx8897_kick(dev);
 }
 
-int avm_cvx8897_init(struct avm_device *dev)
+int avmcv710_cvx8897_init(struct avmcv710_device *dev)
 {
 	dev->cvx_wq = alloc_ordered_workqueue("avmcv710-cvx", 0);
 	if (!dev->cvx_wq)
 		return -ENOMEM;
-	INIT_WORK(&dev->cvx_work, avm_cvx_work);
+	INIT_WORK(&dev->cvx_work, avmcv710_cvx_work);
 	return 0;
 }
 
-void avm_cvx8897_fini(struct avm_device *dev)
+void avmcv710_cvx8897_fini(struct avmcv710_device *dev)
 {
 	if (!dev->cvx_wq)
 		return;

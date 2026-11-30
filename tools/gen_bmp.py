@@ -28,7 +28,7 @@ The raster is stored **run-length encoded** (word, count pairs) rather than
 raw: the images are mostly flat limited-range black around a centred dialog
 box, so RLE shrinks the generated header ~7x (14.8 MB -> ~2.2 MB) and the
 compiled .rodata ~3x (2.4 MB -> 0.74 MB).  The driver expands it once into a
-small sprite buffer (avmcv710-status.c, avm_splash_expand()).
+small sprite buffer (avmcv710-status.c, avmcv710_splash_expand()).
 
 Inputs, in the chosen directory:
     aver_custom_no_signal.bmp
@@ -150,12 +150,12 @@ def main():
     lines.append(" * when the input is absent, out of range or encrypted, matching")
     lines.append(" * the behavior of the official Windows/macOS driver.")
     lines.append(" */")
-    lines.append("#ifndef AVM_CV710_BMP_H")
-    lines.append("#define AVM_CV710_BMP_H")
+    lines.append("#ifndef AVMCV710_CV710_BMP_H")
+    lines.append("#define AVMCV710_CV710_BMP_H")
     lines.append("")
-    lines.append(f"#define AVM_BMP_W\t\t{W}u")
-    lines.append(f"#define AVM_BMP_H\t\t{H}u")
-    lines.append(f"#define AVM_BMP_WORDS\t\t({W}u * {H}u / 2u)")
+    lines.append(f"#define AVMCV710_BMP_W\t\t{W}u")
+    lines.append(f"#define AVMCV710_BMP_H\t\t{H}u")
+    lines.append(f"#define AVMCV710_BMP_WORDS\t\t({W}u * {H}u / 2u)")
     lines.append("")
 
     total_runs = 0
@@ -166,12 +166,12 @@ def main():
             raise SystemExit(f"{fname}: bad conversion size {len(yuyv)}")
         runs = rle_words(yuyv)
         total_runs += len(runs)
-        lines.append(f"#define AVM_BMP_{key.upper()}_RUNS\t{len(runs)}u")
-        emit_rle(lines, f"avm_bmp_{key}_rle", runs)
+        lines.append(f"#define AVMCV710_BMP_{key.upper()}_RUNS\t{len(runs)}u")
+        emit_rle(lines, f"avmcv710_bmp_{key}_rle", runs)
 
     lines.append(f"/* {total_runs} runs total; decoded size "
                  f"{len(SRC) * W * H * 2} bytes */")
-    lines.append("#endif /* AVM_CV710_BMP_H */")
+    lines.append("#endif /* AVMCV710_CV710_BMP_H */")
 
     # Kbuild can pass a bare filename (no directory component), for which
     # dirname() is "" and makedirs("") fails. Only create a directory when

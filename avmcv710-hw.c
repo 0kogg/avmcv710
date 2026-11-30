@@ -27,7 +27,7 @@
  * arrays, which are vmalloc'd under CONFIG_VMAP_STACK.  Bounce every EP1
  * transfer through kmalloc'd memory here so no caller has to care.
  */
-static int avm_ep1_write_t(struct avm_device *dev, const u8 *data,
+static int avmcv710_ep1_write_t(struct avmcv710_device *dev, const u8 *data,
 			   size_t len, int timeout)
 {
 	int actual = 0;
@@ -41,7 +41,7 @@ static int avm_ep1_write_t(struct avm_device *dev, const u8 *data,
 	if (!buf)
 		return -ENOMEM;
 	ret = usb_bulk_msg(dev->udev,
-			   usb_sndbulkpipe(dev->udev, AVM_EP_CTRL_OUT),
+			   usb_sndbulkpipe(dev->udev, AVMCV710_EP_CTRL_OUT),
 			   buf, len, &actual, timeout);
 	kfree(buf);
 	if (ret < 0)
@@ -51,7 +51,7 @@ static int avm_ep1_write_t(struct avm_device *dev, const u8 *data,
 	return 0;
 }
 
-static int avm_ep1_read_t(struct avm_device *dev, u8 *data, size_t len,
+static int avmcv710_ep1_read_t(struct avmcv710_device *dev, u8 *data, size_t len,
 			  int timeout)
 {
 	int actual = 0;
@@ -65,7 +65,7 @@ static int avm_ep1_read_t(struct avm_device *dev, u8 *data, size_t len,
 	if (!buf)
 		return -ENOMEM;
 	ret = usb_bulk_msg(dev->udev,
-			   usb_rcvbulkpipe(dev->udev, AVM_EP_CTRL_IN),
+			   usb_rcvbulkpipe(dev->udev, AVMCV710_EP_CTRL_IN),
 			   buf, len, &actual, timeout);
 	if (ret >= 0 && actual > 0)
 		memcpy(data, buf, min_t(size_t, actual, len));
@@ -77,14 +77,14 @@ static int avm_ep1_read_t(struct avm_device *dev, u8 *data, size_t len,
 	return 0;
 }
 
-int avm_ep1_write(struct avm_device *dev, const u8 *data, size_t len)
+int avmcv710_ep1_write(struct avmcv710_device *dev, const u8 *data, size_t len)
 {
-	return avm_ep1_write_t(dev, data, len, AVM_BOOT_WRITE_TIMEOUT);
+	return avmcv710_ep1_write_t(dev, data, len, AVMCV710_BOOT_WRITE_TIMEOUT);
 }
 
-int avm_ep1_read(struct avm_device *dev, u8 *data, size_t len)
+int avmcv710_ep1_read(struct avmcv710_device *dev, u8 *data, size_t len)
 {
-	return avm_ep1_read_t(dev, data, len, AVM_BOOT_READ_TIMEOUT);
+	return avmcv710_ep1_read_t(dev, data, len, AVMCV710_BOOT_READ_TIMEOUT);
 }
 
 /*
@@ -99,7 +99,7 @@ int avm_ep1_read(struct avm_device *dev, u8 *data, size_t len)
  * device, so the next bootstrap starts clean.  A short read or a timeout
  * means the FIFO is empty.
  */
-void avm_ep1_drain(struct avm_device *dev)
+void avmcv710_ep1_drain(struct avmcv710_device *dev)
 {
 	u8 *buf;
 	int actual, ret, i;
@@ -111,7 +111,7 @@ void avm_ep1_drain(struct avm_device *dev)
 	for (i = 0; i < 4; i++) {
 		actual = 0;
 		ret = usb_bulk_msg(dev->udev,
-				   usb_rcvbulkpipe(dev->udev, AVM_EP_CTRL_IN),
+				   usb_rcvbulkpipe(dev->udev, AVMCV710_EP_CTRL_IN),
 				   buf, 512, &actual, 20);
 		if (ret || actual < 512)
 			break;
@@ -120,7 +120,7 @@ void avm_ep1_drain(struct avm_device *dev)
 }
 
 /* Status-path EP1 transactions (500 ms, like the userspace driver). */
-#define AVM_STATUS_IO_TIMEOUT	500
+#define AVMCV710_STATUS_IO_TIMEOUT	500
 
 /*
  * I2C bridge (matches UsbStream::sendI2cWrite/sendI2cRead exactly):
@@ -132,18 +132,18 @@ void avm_ep1_drain(struct avm_device *dev)
  * thread would be garbage, exactly the class of CV-03 bug the userspace
  * driver serializes against).
  */
-int avm_i2c_write(struct avm_device *dev, u8 slave7, u8 reg, u8 val)
+int avmcv710_i2c_write(struct avmcv710_device *dev, u8 slave7, u8 reg, u8 val)
 {
 	u8 cmd[5] = { 0x01, slave7, 0x01, reg, val };
 	int ret;
 
 	mutex_lock(&dev->ctrl_lock);
-	ret = avm_ep1_write_t(dev, cmd, sizeof(cmd), AVM_STATUS_IO_TIMEOUT);
+	ret = avmcv710_ep1_write_t(dev, cmd, sizeof(cmd), AVMCV710_STATUS_IO_TIMEOUT);
 	mutex_unlock(&dev->ctrl_lock);
 	return ret;
 }
 
-int avm_i2c_read_block(struct avm_device *dev, u8 slave7, u8 reg,
+int avmcv710_i2c_read_block(struct avmcv710_device *dev, u8 slave7, u8 reg,
 		       u8 *data, u8 len)
 {
 	u8 cmd[5] = { 0x02, slave7, 0x01, len, reg };
@@ -153,9 +153,9 @@ int avm_i2c_read_block(struct avm_device *dev, u8 slave7, u8 reg,
 		return -EINVAL;
 
 	mutex_lock(&dev->ctrl_lock);
-	wret = avm_ep1_write_t(dev, cmd, sizeof(cmd), AVM_STATUS_IO_TIMEOUT);
+	wret = avmcv710_ep1_write_t(dev, cmd, sizeof(cmd), AVMCV710_STATUS_IO_TIMEOUT);
 	if (!wret)
-		ret = avm_ep1_read_t(dev, data, len, AVM_STATUS_IO_TIMEOUT);
+		ret = avmcv710_ep1_read_t(dev, data, len, AVMCV710_STATUS_IO_TIMEOUT);
 	else
 		ret = wret;
 	if (ret) {
@@ -181,12 +181,12 @@ int avm_i2c_read_block(struct avm_device *dev, u8 slave7, u8 reg,
  * value avoids the failing read entirely.  The same is safe before the
  * bootstrap: the command list reprograms 0x05 from scratch.
  */
-int avm_fpga_work_mode(struct avm_device *dev, bool work)
+int avmcv710_fpga_work_mode(struct avmcv710_device *dev, bool work)
 {
 	u8 mode = work ? 0x02 : 0x00;
 	int ret;
 
-	ret = avm_i2c_write(dev, 0x10, 0x05, mode);
+	ret = avmcv710_i2c_write(dev, 0x10, 0x05, mode);
 	if (ret)
 		dev_warn_ratelimited(&dev->udev->dev,
 			"fpga work mode: write 0x10/0x05=0x%02x failed: %d\n",
@@ -200,13 +200,13 @@ int avm_fpga_work_mode(struct avm_device *dev, bool work)
  * Fx3Firmware::resetStreamDMA.  Serialized under ctrl_lock with the
  * other control traffic.
  */
-int avm_reset_stream_dma(struct avm_device *dev)
+int avmcv710_reset_stream_dma(struct avmcv710_device *dev)
 {
 	u8 cmd = 0x14;
 	int ret;
 
 	mutex_lock(&dev->ctrl_lock);
-	ret = avm_ep1_write(dev, &cmd, 1);
+	ret = avmcv710_ep1_write(dev, &cmd, 1);
 	mutex_unlock(&dev->ctrl_lock);
 	if (ret)
 		dev_warn_ratelimited(&dev->udev->dev,
@@ -223,7 +223,7 @@ int avm_reset_stream_dma(struct avm_device *dev)
  * On failure the FX3 may be mid-sequence; we do not retry inside probe;
  * the caller tears the interface down and probe returns -EIO/-ETIMEDOUT.
  */
-int avm_bootstrap(struct avm_device *dev)
+int avmcv710_bootstrap(struct avmcv710_device *dev)
 {
 	u8 *scratch;
 	int ret = 0;
@@ -233,8 +233,8 @@ int avm_bootstrap(struct avm_device *dev)
 	if (!scratch)
 		return -ENOMEM;
 
-	for (i = 0; i < AVM_BOOT_CMD_COUNT; i++) {
-		const struct avm_boot_cmd *c = &avm_boot_cmds[i];
+	for (i = 0; i < AVMCV710_BOOT_CMD_COUNT; i++) {
+		const struct avmcv710_boot_cmd *c = &avmcv710_boot_cmds[i];
 
 		/* Never feed the 2048-byte scratch more than it holds: a
 		 * regenerated trace with an oversized entry would overrun
@@ -245,15 +245,15 @@ int avm_bootstrap(struct avm_device *dev)
 			break;
 		}
 
-		if (c->op == AVM_BOOT_OP_WRITE) {
-			if (WARN_ON_ONCE(c->off + c->len > AVM_BOOT_BLOB_BYTES)) {
+		if (c->op == AVMCV710_BOOT_OP_WRITE) {
+			if (WARN_ON_ONCE(c->off + c->len > AVMCV710_BOOT_BLOB_BYTES)) {
 				ret = -EINVAL;
 				break;
 			}
-			memcpy(scratch, avm_boot_blob + c->off, c->len);
-			ret = avm_ep1_write(dev, scratch, c->len);
+			memcpy(scratch, avmcv710_boot_blob + c->off, c->len);
+			ret = avmcv710_ep1_write(dev, scratch, c->len);
 		} else {
-			ret = avm_ep1_read(dev, scratch, c->len);
+			ret = avmcv710_ep1_read(dev, scratch, c->len);
 		}
 		if (ret) {
 			dev_err(&dev->udev->dev,

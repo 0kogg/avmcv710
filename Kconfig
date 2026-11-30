@@ -6,7 +6,7 @@
 
 config VIDEO_AVMCV710
 	tristate "AVerMedia ExtremeCap U3 (CV710) USB capture support"
-	depends on USB && VIDEO_DEV && SND
+	depends on USB && VIDEO_DEV && SND && !CPU_BIG_ENDIAN
 	select SND_PCM
 	select VIDEOBUF2_VMALLOC
 	help
@@ -27,3 +27,6 @@ config VIDEO_AVMCV710
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called avmcv710.
+
+	  See Documentation/admin-guide/media/avmcv710.rst for the module
+	  parameters and known limitations.

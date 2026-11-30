@@ -9,18 +9,18 @@
  * op=1: bulk IN  EP1 read of 'len' bytes (response ignored)
  */
 
-#define AVM_BOOT_CMD_COUNT 871u
-#define AVM_BOOT_BLOB_BYTES 4495u
-#define AVM_BOOT_OP_WRITE 0u
-#define AVM_BOOT_OP_READ  1u
+#define AVMCV710_BOOT_CMD_COUNT 871u
+#define AVMCV710_BOOT_BLOB_BYTES 4495u
+#define AVMCV710_BOOT_OP_WRITE 0u
+#define AVMCV710_BOOT_OP_READ  1u
 
-struct avm_boot_cmd {
+struct avmcv710_boot_cmd {
 	u8 op;
 	u16 len;
 	u32 off;
 };
 
-static const struct avm_boot_cmd avm_boot_cmds[] = {
+static const struct avmcv710_boot_cmd avmcv710_boot_cmds[] = {
 	{ 0, 6u, 0u },
 	{ 1, 512u, 0u },
 	{ 0, 1u, 6u },
@@ -894,7 +894,7 @@ static const struct avm_boot_cmd avm_boot_cmds[] = {
 	{ 0, 5u, 4490u },
 };
 
-static const u8 avm_boot_blob[] = {
+static const u8 avmcv710_boot_blob[] = {
 	0x0e,0x02,0x07,0xfe,0x02,0x00,0x08,0x01,0x74,0x01,0x06,0x00,0x01,0x74,0x01,0x02,
 	0x31,0x01,0x74,0x01,0x06,0x00,0x01,0x74,0x01,0x02,0x33,0x01,0x74,0x01,0x06,0x00,
 	0x01,0x74,0x01,0x02,0x31,0x05,0xb8,0x00,0x00,0x0a,0x07,0x00,0x00,0x00,0x00,0x00,

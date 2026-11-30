@@ -4,7 +4,7 @@
  *
  * The FPGA interleaves 0x58FFFF00-marked audio frames into the same EP 0x83
  * bulk stream as the C0/C1 video frames; the parser (avmcv710-parser.c)
- * demuxes them and hands the raw payload bytes here via avm_audio_push().
+ * demuxes them and hands the raw payload bytes here via avmcv710_audio_push().
  *
  * Wire format (verified against the official driver and the userspace port,
  * lgxdevice.cpp + SdlAudioOutput.cpp):
@@ -13,8 +13,8 @@
  *     valid range 512..8192 bytes, 4-byte aligned (payload is word-sized)
  *   - the payload is packed S16LE stereo at the HDMI audio clock.  The
  *     source's real rate comes from the Audio InfoFrame (read by the status
- *     poll and published in avm_signal.audio_rate); the sink advertises
- *     the seven HDMI rates from 32 to 192 kHz. avm_audio_pcm_open() pins
+ *     poll and published in avmcv710_signal.audio_rate); the sink advertises
+ *     the seven HDMI rates from 32 to 192 kHz. avmcv710_audio_pcm_open() pins
  *     the source rate because the FPGA does not resample
  *   - payload is followed by 0xAA5555AA padding until the next marker
  *
@@ -25,7 +25,7 @@
  * (process-context) parser worker every time the write cursor crosses a
  * full period, so the PCM is marked non-atomic.
  *
- * Lifecycle: avm_audio_init() runs at probe (failure is non-fatal: video
+ * Lifecycle: avmcv710_audio_init() runs at probe (failure is non-fatal: video
  * still works without audio).  Registration is enabled by default and can
  * be disabled with avm_audio=0.  On disconnect fini() detaches the card from
  * the device and defers freeing the card state until its files close.
@@ -43,20 +43,20 @@
 /* the PCM device cannot register before the sound core is loaded */
 MODULE_SOFTDEP("pre: snd-pcm");
 
-#define AVM_AUDIO_RATE_MAX	192000	/* full HDMI receiver sink set */
-#define AVM_AUDIO_CHANNELS	2	/* S16LE interleaved stereo */
-#define AVM_AUDIO_RING_BYTES	(1u << 20) /* PCM buffer max: ~5.5 s @ 48k */
-#define AVM_AUDIO_BUFFER_MIN	32768	/* ensure ring >= 4x max 8192 B packet */
-#define AVM_AUDIO_PERIOD_MIN	4096	/* ~21.3 ms @ 48k/2ch/S16LE */
+#define AVMCV710_AUDIO_RATE_MAX	192000	/* full HDMI receiver sink set */
+#define AVMCV710_AUDIO_CHANNELS	2	/* S16LE interleaved stereo */
+#define AVMCV710_AUDIO_RING_BYTES	(1u << 20) /* PCM buffer max: ~5.5 s @ 48k */
+#define AVMCV710_AUDIO_BUFFER_MIN	32768	/* ensure ring >= 4x max 8192 B packet */
+#define AVMCV710_AUDIO_PERIOD_MIN	4096	/* ~21.3 ms @ 48k/2ch/S16LE */
 
-static bool avm_audio = true;	/* default 1=on: hardware-verified 2026-10-16 */
-module_param(avm_audio, bool, 0444);
+static bool avmcv710_audio = true;	/* default 1=on: hardware-verified 2026-10-16 */
+module_param_named(avm_audio, avmcv710_audio, bool, 0444);
 MODULE_PARM_DESC(avm_audio, "Register the AVMCV710 ALSA capture card at probe (default 1=on; pass avm_audio=0 to disable)");
-static int avm_audio_index = -1;	/* snd-card index, -1 = auto */
-static char *avm_audio_id = "AVMCV710";
-module_param(avm_audio_index, int, 0444);
+static int avmcv710_audio_index = -1;	/* snd-card index, -1 = auto */
+static char *avmcv710_audio_id = "AVMCV710";
+module_param_named(avm_audio_index, avmcv710_audio_index, int, 0444);
 MODULE_PARM_DESC(avm_audio_index, "ALSA card index for the capture PCM (-1 = auto)");
-module_param(avm_audio_id, charp, 0444);
+module_param_named(avm_audio_id, avmcv710_audio_id, charp, 0444);
 MODULE_PARM_DESC(avm_audio_id, "ALSA card id for the capture PCM");
 
 /*
@@ -64,11 +64,11 @@ MODULE_PARM_DESC(avm_audio_id, "ALSA card id for the capture PCM");
  * position inside the PCM buffer is base % dma_bytes, so period-crossing
  * detection survives the wrap-around.
  */
-struct avm_audio {
+struct avmcv710_audio {
 	/* Serializes close/trigger's device operations against fini. */
 	struct mutex dev_lock;
 	spinlock_t lock;		/* protects PCM state, dev and dying */
-	struct avm_device *dev;
+	struct avmcv710_device *dev;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
 	struct snd_pcm_substream *substream; /* sole capture client */
@@ -81,11 +81,16 @@ struct avm_audio {
 	u32 measured_bps;		/* measured production byte rate */
 	u32 warned_app_rate;		/* drift warning state */
 	u32 warned_src_rate;
+	/* snd_pcm_period_elapsed() runs outside a->lock.  Count in-flight
+	 * notifications so hw_free can wait before the runtime is detached.
+	 */
+	atomic_t notif_inflight;
+	wait_queue_head_t notif_wait;
 	bool running;			/* PCM triggered START */
 	bool dying;			/* card teardown started */
 };
 
-static void avm_audio_card_free(struct snd_card *card)
+static void avmcv710_audio_card_free(struct snd_card *card)
 {
 	kfree(card->private_data);
 }
@@ -93,7 +98,7 @@ static void avm_audio_card_free(struct snd_card *card)
 /* ------------------------------------------------------------------ */
 /* PCM ops                                                             */
 
-static const struct snd_pcm_hardware avm_audio_hw = {
+static const struct snd_pcm_hardware avmcv710_audio_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
@@ -103,12 +108,12 @@ static const struct snd_pcm_hardware avm_audio_hw = {
 		 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
 		 SNDRV_PCM_RATE_192000,
 	.rate_min = 32000,
-	.rate_max = AVM_AUDIO_RATE_MAX,
-	.channels_min = AVM_AUDIO_CHANNELS,
-	.channels_max = AVM_AUDIO_CHANNELS,
-	.buffer_bytes_max = AVM_AUDIO_RING_BYTES,
-	.period_bytes_min = AVM_AUDIO_PERIOD_MIN,
-	.period_bytes_max = AVM_AUDIO_RING_BYTES / 2,
+	.rate_max = AVMCV710_AUDIO_RATE_MAX,
+	.channels_min = AVMCV710_AUDIO_CHANNELS,
+	.channels_max = AVMCV710_AUDIO_CHANNELS,
+	.buffer_bytes_max = AVMCV710_AUDIO_RING_BYTES,
+	.period_bytes_min = AVMCV710_AUDIO_PERIOD_MIN,
+	.period_bytes_max = AVMCV710_AUDIO_RING_BYTES / 2,
 	.periods_min = 2,
 	.periods_max = 1024,
 	.fifo_size = 0,
@@ -126,7 +131,7 @@ static const struct snd_pcm_hardware avm_audio_hw = {
  * drains at 48 kHz, the cyclic buffer overruns and capture latency steps
  * forward forever.
  */
-static u32 avm_audio_source_rate(struct avm_device *dev)
+static u32 avmcv710_audio_source_rate(struct avmcv710_device *dev)
 {
 	unsigned long flags;
 	u32 rate;
@@ -135,12 +140,12 @@ static u32 avm_audio_source_rate(struct avm_device *dev)
 	rate = dev->sig.audio_rate_valid ? dev->sig.audio_rate : 0;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	return avm_audio_rate_valid(rate) ? rate : 0;
+	return avmcv710_audio_rate_valid(rate) ? rate : 0;
 }
 
-static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
+static int avmcv710_audio_pcm_open(struct snd_pcm_substream *subs)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	u32 src_rate;
 	unsigned long flags;
 
@@ -154,10 +159,10 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 		return -EBUSY;
 	}
 	a->substream = subs;
-	src_rate = avm_audio_source_rate(a->dev);
+	src_rate = avmcv710_audio_source_rate(a->dev);
 	spin_unlock_irqrestore(&a->lock, flags);
 
-	subs->runtime->hw = avm_audio_hw;
+	subs->runtime->hw = avmcv710_audio_hw;
 	/*
 	 * Pin the sink to the source's rate when it is known.  Nothing in the
 	 * path resamples, so an application opening at any other rate would
@@ -173,8 +178,8 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 	/* payload and period sizes stay frame-aligned (4 B S16LE stereo) */
 	snd_pcm_hw_constraint_minmax(subs->runtime,
 				      SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
-				      AVM_AUDIO_BUFFER_MIN,
-				      AVM_AUDIO_RING_BYTES);
+				      AVMCV710_AUDIO_BUFFER_MIN,
+				      AVMCV710_AUDIO_RING_BYTES);
 	snd_pcm_hw_constraint_step(subs->runtime, 0,
 				   SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 4);
 	snd_pcm_hw_constraint_step(subs->runtime, 0,
@@ -182,9 +187,9 @@ static int avm_audio_pcm_open(struct snd_pcm_substream *subs)
 	return 0;
 }
 
-static int avm_audio_pcm_close(struct snd_pcm_substream *subs)
+static int avmcv710_audio_pcm_close(struct snd_pcm_substream *subs)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	unsigned long flags;
 
 	/* Never take dev_lock/stream_lock or stop the pipeline here: ALSA
@@ -201,25 +206,25 @@ static int avm_audio_pcm_close(struct snd_pcm_substream *subs)
 	return 0;
 }
 
-static int avm_audio_pcm_hw_params(struct snd_pcm_substream *subs,
+static int avmcv710_audio_pcm_hw_params(struct snd_pcm_substream *subs,
 				  struct snd_pcm_hw_params *params)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	unsigned int rate = params_rate(params);
 
 	if (READ_ONCE(a->dying))
 		return -ENODEV;
 	/* the hw constraints already pin these; belt and braces */
 	if (params_format(params) != SNDRV_PCM_FORMAT_S16_LE ||
-	    params_channels(params) != AVM_AUDIO_CHANNELS ||
-	    !avm_audio_rate_valid(rate))
+	    params_channels(params) != AVMCV710_AUDIO_CHANNELS ||
+	    !avmcv710_audio_rate_valid(rate))
 		return -EINVAL;
 	return 0;
 }
 
-static int avm_audio_pcm_prepare(struct snd_pcm_substream *subs)
+static int avmcv710_audio_pcm_prepare(struct snd_pcm_substream *subs)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	unsigned long flags;
 
 	spin_lock_irqsave(&a->lock, flags);
@@ -232,10 +237,10 @@ static int avm_audio_pcm_prepare(struct snd_pcm_substream *subs)
 	return 0;
 }
 
-static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
+static int avmcv710_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
-	struct avm_device *dev;
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_device *dev;
 	unsigned long flags;
 	int ret = 0;
 
@@ -248,7 +253,7 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		mutex_lock(&dev->stream_lock);
-		ret = avm_pipeline_start(dev, false);
+		ret = avmcv710_pipeline_start(dev, false);
 		mutex_unlock(&dev->stream_lock);
 		if (ret)
 			break;
@@ -280,7 +285,7 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
 		mutex_lock(&dev->stream_lock);
-		ret = avm_pipeline_start(dev, false);
+		ret = avmcv710_pipeline_start(dev, false);
 		mutex_unlock(&dev->stream_lock);
 		if (ret)
 			break;
@@ -297,9 +302,9 @@ out:
 	return ret;
 }
 
-static snd_pcm_uframes_t avm_audio_pcm_pointer(struct snd_pcm_substream *subs)
+static snd_pcm_uframes_t avmcv710_audio_pcm_pointer(struct snd_pcm_substream *subs)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	struct snd_pcm_runtime *rt = subs->runtime;
 	snd_pcm_uframes_t frames;
 	u32 pos, bsize;
@@ -317,32 +322,50 @@ static snd_pcm_uframes_t avm_audio_pcm_pointer(struct snd_pcm_substream *subs)
 	return frames;
 }
 
-static int avm_audio_pcm_hw_free(struct snd_pcm_substream *subs)
+static int avmcv710_audio_pcm_hw_free(struct snd_pcm_substream *subs)
 {
-	struct avm_audio *a = snd_pcm_substream_chip(subs);
+	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	unsigned long flags;
 
 	/*
 	 * Barrier for the vmalloc DMA buffer: snd_pcm_hw_free() (and the
 	 * private_free path) release rt->dma_area right after this op
-	 * returns, while avm_audio_push() copies 0x58 payload into it
+	 * returns, while avmcv710_audio_push() copies 0x58 payload into it
 	 * holding a->lock.  Taking the lock here guarantees no packet is
 	 * mid-memcpy when the application frees the buffer.
 	 */
 	spin_lock_irqsave(&a->lock, flags);
 	a->running = false;
 	spin_unlock_irqrestore(&a->lock, flags);
+
+	/* snd_pcm_period_elapsed() may still be returning from the parser
+	 * worker.  Wait for it before the core frees rt->dma_area/runtime.
+	 * Do not wait in .sync_stop: ALSA calls that with the PCM stream
+	 * mutex held, which is the lock period_elapsed() itself needs.
+	 */
+	wait_event_timeout(a->notif_wait,
+			   atomic_read(&a->notif_inflight) == 0, HZ);
 	return 0;
 }
 
-static const struct snd_pcm_ops avm_audio_ops = {
-	.open		= avm_audio_pcm_open,
-	.close		= avm_audio_pcm_close,
-	.hw_params	= avm_audio_pcm_hw_params,
-	.hw_free	= avm_audio_pcm_hw_free,
-	.prepare	= avm_audio_pcm_prepare,
-	.trigger	= avm_audio_pcm_trigger,
-	.pointer	= avm_audio_pcm_pointer,
+static int avmcv710_audio_pcm_sync_stop(struct snd_pcm_substream *subs)
+{
+	/* No DMA engine to quiesce: new production is gated by .trigger and
+	 * outstanding notifications are drained in .hw_free, which runs
+	 * without the PCM stream mutex.
+	 */
+	return 0;
+}
+
+static const struct snd_pcm_ops avmcv710_audio_ops = {
+	.open		= avmcv710_audio_pcm_open,
+	.close		= avmcv710_audio_pcm_close,
+	.hw_params	= avmcv710_audio_pcm_hw_params,
+	.hw_free	= avmcv710_audio_pcm_hw_free,
+	.sync_stop	= avmcv710_audio_pcm_sync_stop,
+	.prepare	= avmcv710_audio_pcm_prepare,
+	.trigger	= avmcv710_audio_pcm_trigger,
+	.pointer	= avmcv710_audio_pcm_pointer,
 };
 
 /* ------------------------------------------------------------------ */
@@ -356,9 +379,9 @@ static const struct snd_pcm_ops avm_audio_ops = {
  * The PCM must keep its timing - capture clients expect a steady pointer -
  * so the noise is replaced by silence rather than dropped.
  */
-static bool avm_audio_muted(struct avm_device *dev)
+static bool avmcv710_audio_muted(struct avmcv710_device *dev)
 {
-	struct avm_parser *p = &dev->parser;
+	struct avmcv710_parser *p = &dev->parser;
 	unsigned long flags;
 	bool sig_valid, tmds_locked, audio_locked;
 	ktime_t idle;
@@ -402,12 +425,12 @@ static bool avm_audio_muted(struct avm_device *dev)
 	return false;
 }
 
-void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
+void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes)
 {
-	/* Pairs with the release in avm_audio_init(): do not observe a
+	/* Pairs with the release in avmcv710_audio_init(): do not observe a
 	 * partially initialised card from a concurrent parser push.
 	 */
-	struct avm_audio *a = smp_load_acquire(&dev->audio);
+	struct avmcv710_audio *a = smp_load_acquire(&dev->audio);
 	struct snd_pcm_runtime *rt;
 	struct snd_pcm_substream *subs;
 	unsigned long flags;
@@ -420,8 +443,8 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 	if (!a || !bytes)
 		return;
 
-	mute = avm_audio_muted(dev);
-	src_rate = avm_audio_source_rate(dev);
+	mute = avmcv710_audio_muted(dev);
+	src_rate = avmcv710_audio_source_rate(dev);
 
 	spin_lock_irqsave(&a->lock, flags);
 	/* no consumer (never opened / stopped / dying): drop on the floor */
@@ -546,21 +569,25 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 	 * card - which cannot run concurrently with a push because fini()
 	 * happens after the parser is stopped and flushed on disconnect.
 	 */
-	if (periods)
+	if (periods) {
+		atomic_inc(&a->notif_inflight);
 		snd_pcm_period_elapsed(subs);
+		atomic_dec(&a->notif_inflight);
+		wake_up(&a->notif_wait);
+	}
 }
 
 /* ------------------------------------------------------------------ */
 /* init / fini                                                         */
 
-int avm_audio_init(struct avm_device *dev)
+int avmcv710_audio_init(struct avmcv710_device *dev)
 {
 	struct snd_card *card;
 	struct snd_pcm *pcm;
-	struct avm_audio *a;
+	struct avmcv710_audio *a;
 	int ret;
 
-	if (!avm_audio) {
+	if (!avmcv710_audio) {
 		dev_info(&dev->udev->dev,
 			 "ALSA capture PCM disabled (avm_audio=0)\n");
 		return 0;
@@ -571,9 +598,11 @@ int avm_audio_init(struct avm_device *dev)
 		return -ENOMEM;
 	mutex_init(&a->dev_lock);
 	spin_lock_init(&a->lock);
+	atomic_set(&a->notif_inflight, 0);
+	init_waitqueue_head(&a->notif_wait);
 	a->dev = dev;
 
-	ret = snd_card_new(&dev->udev->dev, avm_audio_index, avm_audio_id,
+	ret = snd_card_new(&dev->udev->dev, avmcv710_audio_index, avmcv710_audio_id,
 			   THIS_MODULE, 0, &card);
 	if (ret < 0) {
 		dev_warn(&dev->udev->dev, "snd_card_new failed: %d\n", ret);
@@ -582,7 +611,7 @@ int avm_audio_init(struct avm_device *dev)
 	}
 	a->card = card;
 	card->private_data = a;
-	card->private_free = avm_audio_card_free;
+	card->private_free = avmcv710_audio_card_free;
 
 	strscpy(card->driver, "AVMCV710", sizeof(card->driver));
 	strscpy(card->shortname, "AVerMedia ExtremeCap U3",
@@ -598,9 +627,9 @@ int avm_audio_init(struct avm_device *dev)
 	pcm->private_data = a;
 	/* the parser worker (process context) calls period_elapsed() */
 	pcm->nonatomic = 1;
-	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &avm_audio_ops);
+	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &avmcv710_audio_ops);
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0,
-				       AVM_AUDIO_RING_BYTES);
+				       AVMCV710_AUDIO_RING_BYTES);
 	strscpy(pcm->name, "HDMI audio capture", sizeof(pcm->name));
 
 	ret = snd_card_register(card);
@@ -620,9 +649,9 @@ err_card:
 	return ret;
 }
 
-void avm_audio_fini(struct avm_device *dev)
+void avmcv710_audio_fini(struct avmcv710_device *dev)
 {
-	struct avm_audio *a;
+	struct avmcv710_audio *a;
 	unsigned long flags;
 
 	/* The parser has stopped. Exclude VIDIOC_LOG_STATUS from card free. */
@@ -647,10 +676,10 @@ void avm_audio_fini(struct avm_device *dev)
 }
 
 /* VIDIOC_LOG_STATUS telemetry: the drift and overrun numbers live here. */
-void avm_audio_log_status(struct avm_device *dev)
+void avmcv710_audio_log_status(struct avmcv710_device *dev)
 {
-	/* Pairs with the store-release in avm_audio_init(). */
-	struct avm_audio *a = smp_load_acquire(&dev->audio);
+	/* Pairs with the store-release in avmcv710_audio_init(). */
+	struct avmcv710_audio *a = smp_load_acquire(&dev->audio);
 	unsigned long flags;
 	u64 produced, missed, overruns;
 	u32 measured_bps, app_rate = 0, src_rate;
@@ -663,7 +692,7 @@ void avm_audio_log_status(struct avm_device *dev)
 		return;
 	}
 
-	src_rate = avm_audio_source_rate(dev);
+	src_rate = avmcv710_audio_source_rate(dev);
 	spin_lock_irqsave(&a->lock, flags);
 	produced = a->produced;
 	missed = a->missed;

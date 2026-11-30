@@ -20,8 +20,8 @@
  *   - every bulk transfer during bootstrap has a timeout; probe() returns
  *     -ETIMEDOUT / -EIO instead of hanging the USB stack
  */
-#ifndef AVM_CV710_H
-#define AVM_CV710_H
+#ifndef AVMCV710_CV710_H
+#define AVMCV710_CV710_H
 
 #include <linux/kernel.h>
 #include <linux/ktime.h>
@@ -36,31 +36,31 @@
 #include <media/videobuf2-vmalloc.h>
 
 /* ALSA capture PCM object, defined in avmcv710-audio.c */
-struct avm_audio;
+struct avmcv710_audio;
 
 /* USB identity */
-#define AVM_USB_VID		0x07ca
-#define AVM_USB_PID		0x0710
-#define AVM_EP_CTRL_OUT		0x01	/* FX3 control pipe, bulk OUT */
-#define AVM_EP_CTRL_IN		0x81	/* FX3 control pipe, bulk IN  */
-#define AVM_EP_VIDEO_IN		0x83	/* FX3 video/audio bulk IN   */
+#define AVMCV710_USB_VID		0x07ca
+#define AVMCV710_USB_PID		0x0710
+#define AVMCV710_EP_CTRL_OUT		0x01	/* FX3 control pipe, bulk OUT */
+#define AVMCV710_EP_CTRL_IN		0x81	/* FX3 control pipe, bulk IN  */
+#define AVMCV710_EP_VIDEO_IN		0x83	/* FX3 video/audio bulk IN   */
 
 /*
  * Transfer chunk: the FX3/FPGA DMA boundary.  Every bulk read is this big;
  * a frame spans several chunks and a chunk may hold several frames.
  */
-#define AVM_CHUNK_BYTES		0x1FC000u	/* 2,080,768 */
-#define AVM_CHUNK_WORDS		(AVM_CHUNK_BYTES / 4)
+#define AVMCV710_CHUNK_BYTES		0x1FC000u	/* 2,080,768 */
+#define AVMCV710_CHUNK_WORDS		(AVMCV710_CHUNK_BYTES / 4)
 
 /* Frame limits (words; 1 word = one YUY2 macropixel = 2 pixels) */
-#define AVM_MAX_FRAME_WORDS	(1920u * 1200u / 2u)	/* 1,152,000 */
-#define AVM_FRAME_BPF		(AVM_MAX_FRAME_WORDS * 4)
+#define AVMCV710_MAX_FRAME_WORDS	(1920u * 1200u / 2u)	/* 1,152,000 */
+#define AVMCV710_FRAME_BPF		(AVMCV710_MAX_FRAME_WORDS * 4)
 
 /* Markers (uint32 LE) - none of these are legal YUY2 pairs */
-#define AVM_MARKER_C0		0xC0FFFF00u	/* video frame start  */
-#define AVM_MARKER_C1		0xC1FFFF00u	/* video frame end    */
-#define AVM_MARKER_AUDIO	0x58FFFF00u	/* audio packet start */
-#define AVM_MARKER_AUDIO_PAD	0xAA5555AAu	/* audio pad / DMA align */
+#define AVMCV710_MARKER_C0		0xC0FFFF00u	/* video frame start  */
+#define AVMCV710_MARKER_C1		0xC1FFFF00u	/* video frame end    */
+#define AVMCV710_MARKER_AUDIO	0x58FFFF00u	/* audio packet start */
+#define AVMCV710_MARKER_AUDIO_PAD	0xAA5555AAu	/* audio pad / DMA align */
 
 /*
  * Legal YUY2 "studio black" macropixel (Y=16, U=128, Y=16, V=128).  The
@@ -69,15 +69,15 @@ struct avm_audio;
  * black-padded rather than dropped.  Used to pad the tail of a short C1
  * frame (PROTOCOL.md §3, "Active Video Frame Validation and Padding").
  */
-#define AVM_PAD_WORD		0x80108010u
+#define AVMCV710_PAD_WORD		0x80108010u
 
 /*
  * HDMI audio sample rate assumed when the Audio InfoFrame is absent or
  * unreadable (Hz) and no valid rate has been published yet.
  */
-#define AVM_AUDIO_RATE_DEFAULT	48000u
+#define AVMCV710_AUDIO_RATE_DEFAULT	48000u
 
-static inline bool avm_audio_rate_valid(u32 rate)
+static inline bool avmcv710_audio_rate_valid(u32 rate)
 {
 	switch (rate) {
 	case 32000:
@@ -98,32 +98,32 @@ static inline bool avm_audio_rate_valid(u32 rate)
  * still covering USB scheduling jitter.  6+ URBs pre-buffered ~2 frames and
  * showed up as visible latency in OBS.
  */
-#define AVM_NUM_URBS		4
+#define AVMCV710_NUM_URBS		4
 /* Bootstrap control timeouts */
-#define AVM_BOOT_WRITE_TIMEOUT	2000
-#define AVM_BOOT_READ_TIMEOUT	2000
+#define AVMCV710_BOOT_WRITE_TIMEOUT	2000
+#define AVMCV710_BOOT_READ_TIMEOUT	2000
 
-struct avm_device;
+struct avmcv710_device;
 
 /*
  * Mode descriptor.  1 word = 1 YUY2 macropixel = 2 px.  `target` is the
  * word count a C1 is presented at: the standard table entries are fixed, and
  * the adaptive entries adopt the word count of the sample that matched the
  * ADV7604 measurement.  A short frame is black-padded up to `target` and a
- * long one truncated (avm_reconcile_frame); only counts outside the mode
+ * long one truncated (avmcv710_reconcile_frame); only counts outside the mode
  * window are dropped (CV-23).
  */
-struct avm_mode {
+struct avmcv710_mode {
 	u32 w, h, target;
 	const char *name;
 	bool interlaced;
 };
 
 /* Per-USB-request bookkeeping */
-struct avm_urb {
-	struct avm_device *dev;	/* owning device */
+struct avmcv710_urb {
+	struct avmcv710_device *dev;	/* owning device */
 	struct urb *urb;
-	u8 *transfer;		/* URB DMA target (AVM_CHUNK_BYTES) */
+	u8 *transfer;		/* URB DMA target (AVMCV710_CHUNK_BYTES) */
 	u8 *parse_buf;		/* headroom buffer passed to the parser */
 	struct list_head done;	/* chained in dev->drain_list */
 	bool err;		/* completion carried a nonzero status */
@@ -131,7 +131,7 @@ struct avm_urb {
 };
 
 /* Framing parser state (port of Device::onFrameData, kernel-safe) */
-struct avm_parser {
+struct avmcv710_parser {
 	/* transport */
 	u32 hold[3];		/* words held back across chunk boundary */
 	unsigned int hold_n;
@@ -153,7 +153,7 @@ struct avm_parser {
 	bool have_seq;
 	u32 field_flags;	/* C0 metadata b2 */
 
-	/* staged frame data (kvzalloc, AVM_FRAME_BPF each) */
+	/* staged frame data (kvzalloc, AVMCV710_FRAME_BPF each) */
 	u8 *frame;		/* current frame/field staging buffer */
 	u8 *weave;		/* interlaced weave destination */
 	u8 parity_reliable;
@@ -170,13 +170,13 @@ struct avm_parser {
 	unsigned int mode_serial; /* bumped on each locked switch */
 	u32 frame_sequence;	/* DQBUF sequence counter (V4L2_BUF.sequence) */
 
-	/* scratch mode for the adaptive measurement path (avm_detect_mode):
+	/* scratch mode for the adaptive measurement path (avmcv710_detect_mode):
 	 * populated on every frame examined by the parser worker; the
 	 * reconcile/present step uses ->target, which the tolerant branches set
 	 * to the observed word count.  Per-device: two adapters must not share
 	 * a static scratch mode.
 	 */
-	struct avm_mode meas;
+	struct avmcv710_mode meas;
 
 	/* liveness / pacing: last time real frame data was seen (diagnostic
 	 * stamp), and the rolling frame rate (used to answer g/s_parm)
@@ -195,7 +195,7 @@ struct avm_parser {
 };
 
 /* ADV7604 status snapshot, published by the status worker (~1 Hz poll). */
-struct avm_signal {
+struct avmcv710_signal {
 	bool valid;		/* at least one successful poll published */
 	bool tmds_locked;	/* IO 0x6a: (v & 0xE0) == 0xE0 && (v & 0x10) */
 	bool interlaced;	/* IO 0x12 STDI bit 4 */
@@ -220,23 +220,23 @@ struct avm_signal {
  * image as a captured frame at the negotiated geometry.  The bitmaps come
  * from driver_extracted/win/aver_custom_*.bmp via tools/gen_bmp.py.
  */
-enum avm_splash {
-	AVM_SPLASH_NONE = 0,
-	AVM_SPLASH_NO_SIGNAL,
-	AVM_SPLASH_OUT_OF_RANGE,
-	AVM_SPLASH_HDCP,
-	AVM_SPLASH_CONTENT_PROTECTION,
+enum avmcv710_splash {
+	AVMCV710_SPLASH_NONE = 0,
+	AVMCV710_SPLASH_NO_SIGNAL,
+	AVMCV710_SPLASH_OUT_OF_RANGE,
+	AVMCV710_SPLASH_HDCP,
+	AVMCV710_SPLASH_CONTENT_PROTECTION,
 };
 
 /* RLE source + decoded length for one overlay bitmap. */
-const u32 *avm_splash_bmp(enum avm_splash kind, u32 *runs);
+const u32 *avmcv710_splash_bmp(enum avmcv710_splash kind, u32 *runs);
 
-struct avm_buffer {
+struct avmcv710_buffer {
 	struct vb2_v4l2_buffer vb;	/* must be first */
 	struct list_head list;
 };
 
-struct avm_device {
+struct avmcv710_device {
 	struct usb_device *udev;
 	struct usb_interface *intf;
 
@@ -251,7 +251,7 @@ struct avm_device {
 	/* Negotiated buffer geometry: what the consumer last asked S_FMT for.
 	 * The FPGA cannot scale, so when this differs from the live source
 	 * geometry the parser gates live frames out and the device shows the
-	 * vendor's "signal out of range" overlay (avm_req_mismatch()).
+	 * vendor's "signal out of range" overlay (avmcv710_req_mismatch()).
 	 */
 	u32 qfmt_w, qfmt_h;	/* format the queued buffers were allocated
 				 * for (snapshot at start_streaming); the
@@ -281,16 +281,16 @@ struct avm_device {
 	struct mutex stream_lock;
 	struct workqueue_struct *wq;
 	struct work_struct parse_work;
-	struct avm_urb urbs[AVM_NUM_URBS];
+	struct avmcv710_urb urbs[AVMCV710_NUM_URBS];
 	spinlock_t urbs_lock;		/* protects vb_bufs/drain lists */
-	struct list_head drain_list;	/* avm_urb.done chunks for parser */
-	struct list_head vb_bufs;	/* avm_buffer.list waiting for a frame */
+	struct list_head drain_list;	/* avmcv710_urb.done chunks for parser */
+	struct list_head vb_bufs;	/* avmcv710_buffer.list waiting for a frame */
 	unsigned int pending_bufs;
-	struct avm_parser parser;
+	struct avmcv710_parser parser;
 
 	/* ADV7604 telemetry poll (avmcv710-status.c). Armed only while streaming. */
 	spinlock_t sig_lock;		/* protects dev->sig */
-	struct avm_signal sig;
+	struct avmcv710_signal sig;
 	struct delayed_work status_work;
 	bool status_inited;		/* work initialized (probe err-path guard) */
 	u32 status_tick;		/* tick counter for the poll/pump cadence */
@@ -299,17 +299,17 @@ struct avm_device {
 	 * composited overlay at the negotiated geometry; sprite holds the
 	 * decoded 640x480 bitmap for the current kind.
 	 */
-	enum avm_splash splash;		/* overlay currently shown */
-	enum avm_splash splash_cached;	/* bitmap decoded into sprite */
-	u8 *splash_frame;		/* AVM_FRAME_BPF composited overlay */
-	u8 *sprite;			/* AVM_BMP_WORDS*4 decoded bitmap */
+	enum avmcv710_splash splash;		/* overlay currently shown */
+	enum avmcv710_splash splash_cached;	/* bitmap decoded into sprite */
+	u8 *splash_frame;		/* AVMCV710_FRAME_BPF composited overlay */
+	u8 *sprite;			/* AVMCV710_BMP_WORDS*4 decoded bitmap */
 	u32 splash_w, splash_h, splash_words;
 
 	/* ALSA capture PCM (avmcv710-audio.c): the parser pushes 0x58 audio
 	 * payload bytes into the PCM DMA buffer. Published at registration
 	 * and cleared after the parser drains on disconnect.
 	 */
-	struct avm_audio *audio;
+	struct avmcv710_audio *audio;
 
 	/* USB plumbing */
 	struct usb_anchor urb_anchor;	/* anchored streaming URBs */
@@ -338,57 +338,57 @@ struct avm_device {
 };
 
 /* avmcv710-hw.c */
-int avm_bootstrap(struct avm_device *dev);
-int avm_ep1_write(struct avm_device *dev, const u8 *data, size_t len);
-int avm_ep1_read(struct avm_device *dev, u8 *data, size_t len);
-void avm_ep1_drain(struct avm_device *dev);
-int avm_i2c_write(struct avm_device *dev, u8 slave7, u8 reg, u8 val);
-int avm_i2c_read_block(struct avm_device *dev, u8 slave7, u8 reg,
+int avmcv710_bootstrap(struct avmcv710_device *dev);
+int avmcv710_ep1_write(struct avmcv710_device *dev, const u8 *data, size_t len);
+int avmcv710_ep1_read(struct avmcv710_device *dev, u8 *data, size_t len);
+void avmcv710_ep1_drain(struct avmcv710_device *dev);
+int avmcv710_i2c_write(struct avmcv710_device *dev, u8 slave7, u8 reg, u8 val);
+int avmcv710_i2c_read_block(struct avmcv710_device *dev, u8 slave7, u8 reg,
 		       u8 *data, u8 len);
-int avm_fpga_work_mode(struct avm_device *dev, bool work);
-int avm_reset_stream_dma(struct avm_device *dev);
+int avmcv710_fpga_work_mode(struct avmcv710_device *dev, bool work);
+int avmcv710_reset_stream_dma(struct avmcv710_device *dev);
 
 /* avmcv710-cvx8897.c */
-const u8 *avm_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb,
+const u8 *avmcv710_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb,
 				bool interlaced);
-int avm_cvx8897_apply(struct avm_device *dev, const u8 *values);
-int avm_cvx8897_set_mode(struct avm_device *dev, bool converted);
-int avm_cvx8897_init(struct avm_device *dev);
-void avm_cvx8897_fini(struct avm_device *dev);
-void avm_cvx8897_kick(struct avm_device *dev);
-void avm_cvx8897_request_fps(struct avm_device *dev, u32 fps);
-bool avm_cvx8897_enabled(void);
+int avmcv710_cvx8897_apply(struct avmcv710_device *dev, const u8 *values);
+int avmcv710_cvx8897_set_mode(struct avmcv710_device *dev, bool converted);
+int avmcv710_cvx8897_init(struct avmcv710_device *dev);
+void avmcv710_cvx8897_fini(struct avmcv710_device *dev);
+void avmcv710_cvx8897_kick(struct avmcv710_device *dev);
+void avmcv710_cvx8897_request_fps(struct avmcv710_device *dev, u32 fps);
+bool avmcv710_cvx8897_enabled(void);
 
 /* avmcv710-video.c */
-int avm_video_register(struct avm_device *dev);
-void avm_source_change(struct avm_device *dev);
-void avm_live_geometry(struct avm_device *dev, u32 *w, u32 *h);
-void avm_get_format(struct avm_device *dev, struct v4l2_pix_format *pix);
-void avm_publish_geometry(struct avm_device *dev, u32 w, u32 h);
-bool avm_req_mismatch(struct avm_device *dev, u32 w, u32 h);
-int avm_pipeline_start(struct avm_device *dev, bool is_video);
-void avm_pipeline_stop(struct avm_device *dev, bool is_video);
+int avmcv710_video_register(struct avmcv710_device *dev);
+void avmcv710_source_change(struct avmcv710_device *dev);
+void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h);
+void avmcv710_get_format(struct avmcv710_device *dev, struct v4l2_pix_format *pix);
+void avmcv710_publish_geometry(struct avmcv710_device *dev, u32 w, u32 h);
+bool avmcv710_req_mismatch(struct avmcv710_device *dev, u32 w, u32 h);
+int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video);
+void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video);
 
 /* avmcv710-status.c */
-int avm_status_init(struct avm_device *dev);
-void avm_status_fini(struct avm_device *dev);
-void avm_status_start(struct avm_device *dev);
-void avm_status_stop(struct avm_device *dev);
+int avmcv710_status_init(struct avmcv710_device *dev);
+void avmcv710_status_fini(struct avmcv710_device *dev);
+void avmcv710_status_start(struct avmcv710_device *dev);
+void avmcv710_status_stop(struct avmcv710_device *dev);
 
 
 /* avmcv710-usb.c */
-void avm_return_buffers(struct avm_device *dev, enum vb2_buffer_state state);
-void avm_usb_release(struct avm_device *dev);
+void avmcv710_return_buffers(struct avmcv710_device *dev, enum vb2_buffer_state state);
+void avmcv710_usb_release(struct avmcv710_device *dev);
 
 /* avmcv710-parser.c */
-void avm_parser_reset(struct avm_device *dev);
-void avm_parser_feed(struct avm_device *dev, u32 *d, u32 count);
-void avm_deliver_frame(struct avm_device *dev, const u8 *src, u32 words);
+void avmcv710_parser_reset(struct avmcv710_device *dev);
+void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count);
+void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words);
 
 /* avmcv710-audio.c */
-int avm_audio_init(struct avm_device *dev);
-void avm_audio_fini(struct avm_device *dev);
-void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes);
-void avm_audio_log_status(struct avm_device *dev);
+int avmcv710_audio_init(struct avmcv710_device *dev);
+void avmcv710_audio_fini(struct avmcv710_device *dev);
+void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes);
+void avmcv710_audio_log_status(struct avmcv710_device *dev);
 
-#endif /* AVM_CV710_H */
+#endif /* AVMCV710_CV710_H */
