@@ -105,10 +105,10 @@ sudo ./fix-driver.sh avm_audio=0     # disable ALSA card (video-only)
 `fix-driver.sh` compares the tree build's `srcversion` with the installed
 module to decide whether to install it before reloading.
 
-Kbuild generates the gitignored headers `avmcv710-bmp.h` and
-`avmcv710-cvx8897.h` before compiling their consumers. `make dkms-install`
-stages both generator scripts and their inputs so later DKMS rebuilds can
-generate the headers without the companion checkout.
+The generated headers `avmcv710-bmp.h` and `avmcv710-cvx8897.h` are checked
+into the tree (required for an upstream submission, which cannot run Python
+at build time). Kbuild regenerates them when their inputs change;
+`make dkms-install` stages the generator scripts and inputs for DKMS.
 
 ## Test
 
@@ -160,8 +160,8 @@ output mode first.
 | `avmcv710-audio.c` | ALSA capture PCM (S16LE stereo at the source rate) |
 | `avmcv710-status.c` | ADV7604 status poll (1 Hz), audio rate, standby overlays |
 | `avmcv710-bootstrap.h` | tracked, pre-parsed 871-command bootstrap table |
-| `avmcv710-bmp.h` | generated (gitignored) RLE standby overlays |
-| `avmcv710-cvx8897.h` | generated (gitignored) CVX8897 register tables |
+| `avmcv710-bmp.h` | checked-in generated RLE standby overlays |
+| `avmcv710-cvx8897.h` | checked-in generated CVX8897 register tables |
 | `dkms.conf` | DKMS configuration for building `avmcv710.ko` through Kbuild |
 | `fix-driver.sh` | clean reload helper (closes OBS, checks `srcversion`, installs the tree build) |
 | `tools/gen_bootstrap.py` | generates `avmcv710-bootstrap.h` |

@@ -12,11 +12,8 @@ modules.order
 .*.cmd
 *.o.d
 .tmp_versions/
-# generated overlay header (tools/gen_bmp.py)
-avmcv710-bmp.h
+# generated headers are TRACKED (regenerate with tools/gen_*.py)
 avmcv710-bmp.h.tmp
-# generated CVX8897 tables (tools/gen_cvx8897.py)
-avmcv710-cvx8897.h
 avmcv710-cvx8897.h.tmp
 # python bytecode from the tools/
 __pycache__/

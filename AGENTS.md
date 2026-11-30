@@ -57,8 +57,8 @@ based on the experiment result** — not to rewrite anything.
 │   ├── avmcv710-audio.c      # ALSA card "AVMCV710" capture PCM (TODO-1)
 │   ├── avmcv710-status.c     # ADV7604 telemetry poll (1 Hz, streaming only)
 │   ├── avmcv710-bootstrap.h  # TRACKED: pre-parsed 871-command bootstrap table
-│   ├── avmcv710-bmp.h        # GENERATED (gitignored): RLE 640x480 overlay bitmaps
-│   ├── avmcv710-cvx8897.h    # GENERATED (gitignored): 251 regs x 14 modes
+│   ├── avmcv710-bmp.h        # TRACKED generated: RLE 640x480 overlay bitmaps
+│   ├── avmcv710-cvx8897.h    # TRACKED generated: 251 regs x 14 modes
 │   ├── docs/DEVLOG.md        # parity matrix, dated RE ledger, TODO with acceptance
 │   ├── docs/AGENTS.md        # this handoff document
 │   ├── tools/gen_bmp.py      # regenerates avmcv710-bmp.h
@@ -70,11 +70,11 @@ based on the experiment result** — not to rewrite anything.
 ```
 
 Git notes: all commits since `09a144b` are **local only, nothing pushed**.
-`avmcv710-bootstrap.h` is tracked. Kbuild generates the gitignored
-`avmcv710-bmp.h` and `avmcv710-cvx8897.h` from the companion checkout.
-For manual generation, run `python3 tools/gen_bmp.py` and
-`python3 tools/gen_cvx8897.py > avmcv710-cvx8897.h`. The overlay subsystem
-was removed 2026-10-15 and **restored 2026-10-16** (see DEVLOG).
+`avmcv710-bootstrap.h`, `avmcv710-bmp.h` and `avmcv710-cvx8897.h` are all
+tracked; the latter two are generated but checked in so an upstream build
+does not need Python. Regenerate manually with `python3 tools/gen_bmp.py`
+and `python3 tools/gen_cvx8897.py <json> > avmcv710-cvx8897.h`. The overlay
+subsystem was removed 2026-10-15 and **restored 2026-10-16** (see DEVLOG).
 
 ## 2. Build / install / test (agent cannot sudo — user does install)
 
