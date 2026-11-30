@@ -57,7 +57,7 @@ based on the experiment result** — not to rewrite anything.
 │   ├── avmcv710-audio.c      # ALSA card "AVMCV710" capture PCM (TODO-1)
 │   ├── avmcv710-status.c     # ADV7604 telemetry poll (1 Hz, streaming only)
 │   ├── avmcv710-bootstrap.h  # TRACKED: pre-parsed 871-command bootstrap table
-│   ├── avmcv710-bmp.h        # TRACKED generated: RLE 640x480 overlay bitmaps
+│   ├── avmcv710-bmp.h        # TRACKED generated: original standby message bitmaps
 │   ├── avmcv710-cvx8897.h    # TRACKED generated: 251 regs x 14 modes
 │   ├── docs/DEVLOG.md        # parity matrix, dated RE ledger, TODO with acceptance
 │   ├── docs/AGENTS.md        # this handoff document
@@ -232,20 +232,13 @@ Decision tree (implement based ONLY on the result):
 - **Status poll (TODO-2):** while streaming, a ~30 Hz work ticks; every 30th
   tick (1 Hz) it reads IO 0x20/0x6A (TMDS lock `(v&0xE0)==0xE0 && v&0x10`),
   IO 0x20/0x12 (interlace bit 4), HDMI 0x34/0x07+0x09 (12-bit W/H), publishes
-  `dev->sig` under `sig_lock`.  Every 3rd tick (~10 Hz) it pumps the standby
-  overlay.  `avm_live_geometry()` (shared by `avm_pixfmt`) falls back to
-  `dev->sig` before the first frame locks, then 1920x1080.
-- **Overlays (TODO-3, RESTORED 2026-10-16):** the status worker composites one
-  of the vendor's four 640x480 bitmaps (RLE-decoded from `avmcv710-bmp.h`,
-  drawn **1:1 pixel-perfect, centered** on the buffer canvas
-  (`AVM_YUY2_BLACK`), no scaling, no enlargement; the file is generated from
-  the **macOS** rendition in `cv710userspace/assets/` — see `tools/gen_bmp.py`)
-  and delivers it through `avm_deliver_frame()` when the
-  stream has been idle > 250 ms (TMDS unlocked → no-signal; locked but out of
-  range → out-of-range) **and** when a consumer negotiated a non-native
-  geometry the FPGA cannot scale to (`avm_req_mismatch`; the parser drops live
-  frames while the mismatch holds).  The vendor draws its splash host-side;
-  synthesizing it as a frame is the closest a bare V4L2 node can do.
+  `dev->sig` under `sig_lock`. Every second tick (~15 Hz) it pumps standby.
+  The parser publishes its latest raster under the same lock.
+- **Overlays (TODO-3):** the status worker draws the original no-signal or
+  out-of-range text at the queued buffer geometry and delivers it through
+  `avmcv710_deliver_frame()`. The original glyphs are in `tools/gen_bmp.py`.
+  A live raster change leaves the buffer layout in place until the client
+  releases and replaces its buffers.
 - **Audio (TODO-1), on by default (`avm_audio=1`):** snd-usb-audio push model — parser
   copies 0x58 payload into the PCM DMA buffer, `pointer()` reports the write
   cursor, PCM flagged non-atomic, `snd_pcm_period_elapsed` fired from the
@@ -307,12 +300,12 @@ Decision tree (implement based ONLY on the result):
 |---|--------|-------|
 | TODO-1 | ALSA capture PCM | built + committed `aa16708` + oops fix (opt-in `avm_audio=1`) — **user test pending** |
 | TODO-2 | ADV7604 status poll | built + committed `482fed3`,`7ebb4b6` — **user test pending** |
-| TODO-3 | No-signal/out-of-range overlays | **restored 2026-10-16** (RLE-stored bitmaps, composited at the live geometry) — **user test pending** |
+| TODO-3 | No-signal/out-of-range overlays | Original messages verified on HDMI signal loss and mismatched queue geometry |
 | TODO-4 | Soft-reload / probe -110 timeout | probe timeout -110 after wedged EP1; auto-recovery module param `auto_reset` (default 0=off); test pending after replug |
 | PARSER-PAD | Short frames black-padded (`AVM_PAD_WORD` 0x80108010) to the mode geometry; invented `40000` floor removed | done 2026-10-16 — **user test pending** |
-| FPS-MENU | Frame-interval menu = {native input rate, native/2 when a CVX8897 half-rate table exists}; S_PARM passes through unclamped (half request engages the converter, everything else native) — the fake 9-rate DirectShow menu and the 24 fps black-screen drop-hack are gone (2026-10-17) | done — **user test pending** |
-| RES-OVERLAY | Non-native resolution: vendor paints `aver_custom_out_of_range.bmp`; we show the same overlay via `avm_req_mismatch` when the consumer pinned a geometry, and the parser drops rasters whose geometry differs from the streaming-buffer snapshot (`qfmt`) — no stride shear is possible | done — **user test pending** |
-| FOLLOW-SRC | OBS "leave unchanged": the consumer accepts the live geometry (`follow_source`), and a mid-stream source resolution change is published into `dev->fmt` + `V4L2_EVENT_SOURCE_CHANGE` so buffers renegotiate automatically at the new raster | done 2026-10-17 — **user test pending** |
+| FPS-MENU | G/S_PARM report measured cadence when available. The converter can still be requested with S_PARM when enabled. | Unsupported 30 fps request on a 60 Hz source verified with conversion disabled |
+| RES-OVERLAY | The queue shows the out-of-range message if the new HDMI raster differs from the queued layout. | Verified at 1080p and 720p |
+| FOLLOW-SRC | SOURCE_CHANGE exposes the new raster to TRY_FMT. A client releases its old buffers before allocating new ones. | Verified with a V4L2 client in both directions. Reopen the source in OBS. |
 | FRAMING-LAYER | Where the vendor parses C0/C1 | resolved 2026-10-16: in the driver, byte-wise marker dispatch (readable in `libC877Driver.dylib`) |
 | BOOTSTRAP-PARITY | Diff 871-cmd replay vs `CRXADV7604`/`CLFE3` init in the `.sys` | resolved 2026-10-16: replay == reference capture (0 diffs), trim state-preserving (132 regs), EDID byte-identical to the vendor binaries — `tools/check_bootstrap.py` |
 | — | 2026-10-12 bug-hunt fixes (8 bugs: unload pin, adaptive-mode dead delivery, sequence race, adapter shared scratch mode, URB fail-path leak, status-work pre-init cancel, bootstrap scratch guard, audio hw_free barrier) | fixed + committed; see `### 2026-10-12 (late)` devlog entry |

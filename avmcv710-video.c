@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * V4L2 capture node for the CV710.
- *
- * A single video capture device: YUY2, auto-detected resolution.  The
- * framing parser delivers whichever geometry the source locks (via the
- * 4-frame hysteresis), so a consumer should watch V4L2_EVENT_SOURCE_CHANGE
- * and re-negotiate the format, or simply poll g_fmt.  Buffer planes are
- * always sized to the largest possible frame (1080p) so a resolution
- * change mid-stream can never overflow a queued buffer; vb2 payload is set
- * to the *actual* delivered frame size per buffer.
+ * Source-paced V4L2 capture. The FPGA cannot scale, so the driver advertises
+ * the detected HDMI raster and delivers it only to a matching vb2 queue.
+ * When the input changes, clients can use SOURCE_CHANGE to renegotiate.
  */
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -71,63 +65,15 @@ static int avmcv710_enum_fmt(struct file *file, void *fh,
 	return 0;
 }
 
-/* Current detected geometry (falls back to the ADV7604 measurement before
- * the first frame locks, then 1920x1080).  Always reports the *frame*
- * geometry: the receiver may report only the field height for interlaced
- * input, so double a short (< 700) measured height.
- *
- * The receiver poll (avmcv710-status.c) publishes the same geometry so the
- * parser fallback and the format negotiation agree.
- */
-void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h)
+/* Last detected raster, retained across STREAMOFF for renegotiation. */
+static void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h)
 {
-	u32 ww = 0, hh = 0;
-	bool interlaced = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	if (dev->sig.valid && dev->sig.tmds_locked &&
-	    dev->sig.w >= 320 && dev->sig.w <= 4095 &&
-	    (dev->sig.w & 1) == 0 &&
-	    dev->sig.h >= 120 && dev->sig.h <= 2048) {
-		ww = dev->sig.w;
-		hh = dev->sig.h;
-		interlaced = dev->sig.interlaced;
-	}
+	*w = dev->source_w;
+	*h = dev->source_h;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
-	if (interlaced && hh <= 700)
-		hh *= 2;
-	if ((u64)ww * hh / 2 > AVMCV710_MAX_FRAME_WORDS) {
-		ww = 0;
-		hh = 0;
-	}
-
-	if (!ww || !hh) {
-		ww = READ_ONCE(dev->parser.active_w);
-		hh = READ_ONCE(dev->parser.active_h);
-	}
-	if (!ww || !hh) {
-		ww = 1920;
-		hh = 1080;
-	}
-	*w = ww;
-	*h = hh;
-}
-
-/*
- * True when the consumer negotiated a capture geometry the source cannot
- * provide.  The FPGA passes the raster through with no scaler, so the
- * official driver rejects a non-native S_FMT by showing the "signal out of
- * range" overlay; this driver does the same (avmcv710-status.c delivers the
- * overlay, the parser drops the live frames while the mismatch holds).
- * Called from the parser hot path, so it is a plain READ_ONCE comparison.
- */
-bool avmcv710_req_mismatch(struct avmcv710_device *dev, u32 w, u32 h)
-{
-	u32 rw = READ_ONCE(dev->req_w);
-	u32 rh = READ_ONCE(dev->req_h);
-
-	return rw && rh && (rw != w || rh != h);
 }
 
 static void avmcv710_geom_pixfmt(struct v4l2_pix_format *pix, u32 w, u32 h, u8 cs)
@@ -162,38 +108,20 @@ static void avmcv710_geom_pixfmt(struct v4l2_pix_format *pix, u32 w, u32 h, u8 c
 	pix->priv = 0;
 }
 
-/*
- * Publish a new source geometry into dev->fmt when the consumer followed
- * the live geometry (follow_source, "leave unchanged"):
- * the mode-acquisition path in the parser calls this, then queues
- * V4L2_EVENT_SOURCE_CHANGE, and the consumer renegotiates buffers against
- * the new geometry.  The queued buffers still carry the old geometry, so
- * the parser delivery gate (qfmt snapshot) keeps mismatched frames out
- * until the renegotiation completes.
- */
-void avmcv710_publish_geometry(struct avmcv710_device *dev, u32 w, u32 h)
+static void avmcv710_live_format(struct avmcv710_device *dev,
+				 struct v4l2_pix_format *pix)
 {
-	struct v4l2_pix_format pix = {};
-	u8 cs = 0xFF;
 	unsigned long flags;
+	u32 w, h;
+	u8 cs;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	if (dev->sig.valid)
-		cs = dev->sig.colorspace;
+	w = dev->source_w;
+	h = dev->source_h;
+	cs = dev->sig.valid ? dev->sig.colorspace : 0xff;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	avmcv710_geom_pixfmt(&pix, w, h, cs);
-	mutex_lock(&dev->fmt_lock);
-	if (dev->follow_source)
-		dev->fmt = pix;
-	mutex_unlock(&dev->fmt_lock);
-}
-
-void avmcv710_get_format(struct avmcv710_device *dev, struct v4l2_pix_format *pix)
-{
-	mutex_lock(&dev->fmt_lock);
-	*pix = dev->fmt;
-	mutex_unlock(&dev->fmt_lock);
+	avmcv710_geom_pixfmt(pix, w, h, cs);
 }
 
 static int avmcv710_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
@@ -203,68 +131,21 @@ static int avmcv710_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
-	/* G_FMT is observational.  Rewriting dev->fmt here used to undo a
-	 * successful S_FMT (req_w/req_h stayed at the negotiated size while
-	 * fmt moved to the live raster), giving the parser and the splash
-	 * worker two different strides on the same queue.
-	 */
-	mutex_lock(&dev->fmt_lock);
+	/* Keep the negotiated layout unchanged until all buffers are freed. */
+	if (!vb2_is_busy(&dev->q))
+		avmcv710_live_format(dev, &dev->fmt);
 	f->fmt.pix = dev->fmt;
-	mutex_unlock(&dev->fmt_lock);
 	return 0;
 }
 
 static int avmcv710_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct avmcv710_device *dev = video_drvdata(file);
-	struct v4l2_pix_format *pix = &f->fmt.pix;
-	u32 live_w, live_h;
-	u32 best_w, best_h;
-	u8 cs = 0xFF;
-	unsigned long flags;
 
 	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
-	avmcv710_live_geometry(dev, &live_w, &live_h);
-
-	spin_lock_irqsave(&dev->sig_lock, flags);
-	if (dev->sig.valid)
-		cs = dev->sig.colorspace;
-	spin_unlock_irqrestore(&dev->sig_lock, flags);
-
-	/*
-	 * The FPGA has no scaler: the only geometry it can deliver is the
-	 * live receiver raster.  Accepting anything else left qfmt pinned to
-	 * a different size, the parser dropped every live frame, and the
-	 * consumer saw only the standby overlay at a stale cadence (reported
-	 * as a bogus 30 fps cap with heavy lag).  Always return the live
-	 * geometry, as V4L2 permits for a capture-only device.
-	 */
-	best_w = live_w;
-	best_h = live_h;
-
-	pix->width = best_w;
-	pix->height = best_h;
-	pix->pixelformat = V4L2_PIX_FMT_YUYV;
-	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = best_w * 2;
-	pix->sizeimage = best_w * best_h * 2;
-
-	if (best_h > 576) {
-		pix->colorspace = V4L2_COLORSPACE_REC709;
-		pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
-		pix->xfer_func = V4L2_XFER_FUNC_709;
-	} else {
-		pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
-		pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
-		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
-	}
-	if (cs == 1 || cs == 6 || cs == 7)
-		pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
-	else
-		pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
-	pix->priv = 0;
+	avmcv710_live_format(dev, &f->fmt.pix);
 	return 0;
 }
 
@@ -273,35 +154,12 @@ static int avmcv710_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct avmcv710_device *dev = video_drvdata(file);
 	int ret;
 
-	if (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
-		return -EINVAL;
 	if (vb2_is_busy(&dev->q))
 		return -EBUSY;
 
-	mutex_lock(&dev->fmt_lock);
 	ret = avmcv710_try_fmt(file, fh, f);
-	if (ret)
-		goto out;
-	dev->fmt = f->fmt.pix;
-
-	/*
-	 * Record the consumer's negotiated geometry so the parser and standby
-	 * overlay pump strictly match the allocated buffer size. Any incoming
-	 * raster differing from the negotiated buffer format is gated out
-	 * (avmcv710_req_mismatch()) and presents "Signal Out of Range" at the
-	 * negotiated buffer size, preventing stride corruption and tearing.
-	 */
-	WRITE_ONCE(dev->req_w, f->fmt.pix.width);
-	WRITE_ONCE(dev->req_h, f->fmt.pix.height);
-
-	/*
-	 * try_fmt() already forced the live geometry, so every successful
-	 * S_FMT is a "leave unchanged" negotiation.  A mid-stream source
-	 * resolution change is then followed and reported with SOURCE_CHANGE.
-	 */
-	WRITE_ONCE(dev->follow_source, true);
-out:
-	mutex_unlock(&dev->fmt_lock);
+	if (!ret)
+		dev->fmt = f->fmt.pix;
 	return ret;
 }
 
@@ -404,6 +262,9 @@ static int avmcv710_enum_frameintervals(struct file *file, void *fh,
 		return -EINVAL;
 
 	avmcv710_live_geometry(dev, &live_w, &live_h);
+	if (fiv->width != live_w || fiv->height != live_h)
+		return -EINVAL;
+
 	native = avmcv710_native_fps(dev);
 	half = native / 2;
 
@@ -442,22 +303,11 @@ static int avmcv710_g_parm(struct file *file, void *fh, struct v4l2_streamparm *
 		return -EINVAL;
 	p->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
 	p->parm.capture.readbuffers = 4;
-	if (dev->req_tpf.numerator && dev->req_tpf.denominator)
-		p->parm.capture.timeperframe = dev->req_tpf;
-	else
-		avmcv710_current_interval(dev, &p->parm.capture.timeperframe);
+	avmcv710_current_interval(dev, &p->parm.capture.timeperframe);
 	return 0;
 }
 
-/*
- * Pass the frame interval through unclamped.  The converter decides what
- * actually changes: only a request close to half the measured input rate
- * engages the CVX8897; the input rate itself, or nothing (g_parm then
- * reports the measured delivered rate), is native passthrough.  The old
- * behavior snapped the request onto a canned menu and forced 60 fps when
- * the consumer left the rate unset, which mislabeled the cadence and
- * forced rates the converter cannot produce.
- */
+/* A request may schedule conversion; return the currently delivered rate. */
 static int avmcv710_s_parm(struct file *file, void *fh, struct v4l2_streamparm *p)
 {
 	struct avmcv710_device *dev = video_drvdata(file);
@@ -467,15 +317,10 @@ static int avmcv710_s_parm(struct file *file, void *fh, struct v4l2_streamparm *
 	if (p->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
-	if (tpf->numerator && tpf->denominator) {
-		req_fps = tpf->denominator / tpf->numerator;
-		dev->req_tpf = *tpf;
-	} else {
-		dev->req_tpf.numerator = 0;
-		dev->req_tpf.denominator = 0;
-	}
+	if (tpf->numerator && tpf->denominator)
+		req_fps = DIV_ROUND_CLOSEST_ULL((u64)tpf->denominator,
+					       tpf->numerator);
 
-	WRITE_ONCE(dev->cvx_req_fps, req_fps);
 	avmcv710_cvx8897_request_fps(dev, req_fps);
 	return avmcv710_g_parm(file, fh, p);
 }
@@ -496,13 +341,11 @@ static int avmcv710_log_status(struct file *file, void *fh)
 
 	dev_info(&dev->udev->dev, "=== avmcv710 status ===\n");
 	dev_info(&dev->udev->dev,
-		 "  Stream: %s, live=%ux%u%s, req=%ux%u qfmt=%ux%u follow=%u, fps=%u (native=%u)\n",
+		 "  Stream: %s, live=%ux%u%s, qfmt=%ux%u, fps=%u (native=%u)\n",
 		 READ_ONCE(dev->streaming) ? "ACTIVE" : "IDLE",
 		 live_w, live_h,
 		 READ_ONCE(p->active_interlaced) ? "i" : "p",
-		 READ_ONCE(dev->req_w), READ_ONCE(dev->req_h),
 		 READ_ONCE(dev->qfmt_w), READ_ONCE(dev->qfmt_h),
-		 READ_ONCE(dev->follow_source),
 		 READ_ONCE(p->measured_fps), avmcv710_native_fps(dev));
 	dev_info(&dev->udev->dev,
 		 "  ADV7604: valid=%u tmds=%s %ux%u%s cs=0x%02x (%s) aud_lock=%u rate=%u Hz poll_err=%u\n",
@@ -527,21 +370,24 @@ static int avmcv710_log_status(struct file *file, void *fh)
 	return 0;
 }
 
-/*
- * V4L2_EVENT_SOURCE_CHANGE is queued from the parser worker whenever the
- * locked geometry changes (avmcv710_source_change), so a consumer re-queries
- * g_fmt/S_FMT instead of reading the new raster with the old stride - the
- * resolution-switch freeze/hang the official-driver model avoids.
- */
-void avmcv710_source_change(struct avmcv710_device *dev)
+/* Publish the source raster before notifying clients to renegotiate. */
+void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h)
 {
 	static const struct v4l2_event ev = {
 		.type = V4L2_EVENT_SOURCE_CHANGE,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
 	};
+	unsigned long flags;
+	bool changed;
 
-	v4l2_event_queue(&dev->vdev, &ev);
-	/* A new locked input may need a different converter table. */
+	spin_lock_irqsave(&dev->sig_lock, flags);
+	changed = dev->source_w != w || dev->source_h != h;
+	dev->source_w = w;
+	dev->source_h = h;
+	spin_unlock_irqrestore(&dev->sig_lock, flags);
+
+	if (changed)
+		v4l2_event_queue(&dev->vdev, &ev);
 	avmcv710_cvx8897_kick(dev);
 }
 
@@ -636,7 +482,6 @@ static void avmcv710_buf_queue(struct vb2_buffer *vb)
 
 int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video)
 {
-	struct v4l2_pix_format pix;
 	int ret, i = 0;
 
 	/* dev->stream_lock is held by the caller */
@@ -666,10 +511,9 @@ int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video)
 	dev->watch_last_chunks = atomic64_read(&dev->urb_chunks);
 	dev->watch_started_j = jiffies;
 	dev->watch_silent = false;
-	avmcv710_get_format(dev, &pix);
 	dev_info(&dev->udev->dev,
 		 "STREAMON: %ux%u YUYV, cvx=%s req_fps=%u (trigger=%s)\n",
-		 pix.width, pix.height,
+		 dev->fmt.width, dev->fmt.height,
 		 avmcv710_cvx8897_enabled() ? "on" : "off",
 		 READ_ONCE(dev->cvx_req_fps),
 		 is_video ? "video" : "audio");
@@ -779,8 +623,14 @@ void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video)
 		flush_workqueue(dev->wq);
 
 	/* Keep hardware pipeline streaming if another consumer is still active */
-	if (dev->video_streaming || dev->audio_streaming)
+	if (dev->video_streaming || dev->audio_streaming) {
+		/* The standby pump can also hold a video buffer during teardown. */
+		if (is_video) {
+			avmcv710_status_stop(dev);
+			avmcv710_status_resume(dev);
+		}
 		return;
+	}
 
 	if (!dev->streaming)
 		return;
@@ -840,17 +690,12 @@ void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video)
 static int avmcv710_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct avmcv710_device *dev = vb2_get_drv_priv(q);
-	struct v4l2_pix_format pix;
+	unsigned long flags;
 
-	/*
-	 * Snapshot the geometry the queued buffers were allocated against.
-	 * The parser delivery gate compares against this snapshot, so
-	 * mismatched rasters can never reach the consumer even while
-	 * follow_source already moved dev->fmt to a new source mode.
-	 */
-	avmcv710_get_format(dev, &pix);
-	WRITE_ONCE(dev->qfmt_w, pix.width);
-	WRITE_ONCE(dev->qfmt_h, pix.height);
+	spin_lock_irqsave(&dev->urbs_lock, flags);
+	dev->qfmt_w = dev->fmt.width;
+	dev->qfmt_h = dev->fmt.height;
+	spin_unlock_irqrestore(&dev->urbs_lock, flags);
 
 	return avmcv710_pipeline_start(dev, true);
 }
@@ -893,11 +738,8 @@ int avmcv710_video_register(struct avmcv710_device *dev)
 
 	/* Set the default before publishing either capture node. */
 	avmcv710_geom_pixfmt(&dev->fmt, 1920, 1080, 0xFF);
-	dev->req_w = dev->fmt.width;
-	dev->req_h = dev->fmt.height;
-	dev->qfmt_w = dev->fmt.width;
-	dev->qfmt_h = dev->fmt.height;
-	dev->follow_source = false;
+	dev->source_w = dev->fmt.width;
+	dev->source_h = dev->fmt.height;
 
 	ret = v4l2_device_register(&dev->udev->dev, v4l2_dev);
 	if (ret) {

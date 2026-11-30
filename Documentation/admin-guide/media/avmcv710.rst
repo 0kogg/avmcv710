@@ -33,11 +33,12 @@ Module parameters
 Known limitations
 =================
 
-- The FPGA cannot scale. When the consumer requests a geometry other than
-  the live raster, the driver shows the vendor's "out of range" overlay
-  instead of scaling frames.
-- Frame-rate conversion relies on pre-generated CVX8897 tables; only the
-  modes in those tables are available.
+- The FPGA captures the HDMI source raster. A resolution change triggers
+  ``V4L2_EVENT_SOURCE_CHANGE``. The application can stop capture, release
+  the existing buffers and negotiate the new layout. Until then the
+  capture queue retains its format and carries an out-of-range message.
+- The driver reports the measured frame cadence once available.
+  Half-rate conversion is limited to the modes in the CVX8897 tables.
 - HDCP-protected input is out of scope. The driver never authenticates or
   circumvents HDCP; only unencrypted HDMI capture is supported.
 - The generated overlay and converter headers are checked in; ``tools/``

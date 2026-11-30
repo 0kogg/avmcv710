@@ -280,7 +280,6 @@ static int avmcv710_usb_probe(struct usb_interface *intf,
 	dev->udev = usb_get_dev(udev);
 	dev->intf = intf;
 	mutex_init(&dev->stream_lock);
-	mutex_init(&dev->fmt_lock);
 	mutex_init(&dev->ctrl_lock);
 	spin_lock_init(&dev->urbs_lock);
 	INIT_LIST_HEAD(&dev->drain_list);

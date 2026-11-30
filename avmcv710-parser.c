@@ -362,17 +362,25 @@ static void avmcv710_note_frame(struct avmcv710_parser *p)
 }
 
 /* Deliver a completed frame into the oldest queued vb2 buffer (if any). */
-void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words)
+void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words,
+			    u32 width, u32 height)
 {
 	struct avmcv710_parser *p = &dev->parser;
 	struct avmcv710_buffer *buf;
 	unsigned long flags;
 	void *dst;
 
-	if (!READ_ONCE(dev->streaming))
-		return;
-
 	spin_lock_irqsave(&dev->urbs_lock, flags);
+	if (!READ_ONCE(dev->video_streaming)) {
+		spin_unlock_irqrestore(&dev->urbs_lock, flags);
+		return;
+	}
+	if (width != dev->qfmt_w || height != dev->qfmt_h) {
+		spin_unlock_irqrestore(&dev->urbs_lock, flags);
+		atomic_inc(&p->dropped_frames);
+		return;
+	}
+
 	buf = list_first_entry_or_null(&dev->vb_bufs, struct avmcv710_buffer, list);
 	if (buf) {
 		list_del_init(&buf->list);
@@ -485,7 +493,8 @@ static void avmcv710_weave_field(struct avmcv710_device *dev, u32 field_words)
 		/* keep only the (already interleaved) half-height pair */
 		avmcv710_note_frame(p);
 		WRITE_ONCE(p->consecutive_valid, READ_ONCE(p->consecutive_valid) + 1);
-		avmcv710_deliver_frame(dev, p->weave, frame_words);
+		avmcv710_deliver_frame(dev, p->weave, frame_words,
+					    p->active_w, p->active_h);
 	}
 }
 
@@ -600,10 +609,6 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 			p->pending_count = 1;
 		}
 		if (p->pending_count >= 4) {
-			/* Cross-context writers: avmcv710_live_geometry() (ioctl)
-			 * and the cvx8897 worker READ_ONCE these, so the
-			 * parser must publish them atomically.
-			 */
 			WRITE_ONCE(p->active_w, mode->w);
 			WRITE_ONCE(p->active_h, mode->h);
 			WRITE_ONCE(p->active_interlaced, mode->interlaced);
@@ -611,50 +616,13 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 			p->pending_count = 0;
 			p->fields_woven = 0;
 			WRITE_ONCE(p->mode_serial, READ_ONCE(p->mode_serial) + 1);
-			/*
-			 * When the consumer follows the live geometry
-			 * ("leave unchanged"), publish the new mode into
-			 * dev->fmt before the event so the renegotiation
-			 * lands on the right raster.  The queued buffers
-			 * still carry the old geometry, so the delivery
-			 * gate below keeps mismatched frames out until
-			 * the consumer reallocated.
-			 */
-			avmcv710_publish_geometry(dev, mode->w, mode->h);
-			/* tell consumers to re-negotiate the format */
-			avmcv710_source_change(dev);
+			avmcv710_source_change(dev, mode->w, mode->h);
 			mode_w_changed = false;
 		}
 	}
 
 	/* If the mode is not locked yet this frame is transitional: drop. */
 	if (mode_w_changed) {
-		p->fields_woven = 0;
-		atomic_inc(&p->dropped_frames);
-		return;
-	}
-
-	/*
-	 * The FPGA cannot scale: live frames are only delivered when the
-	 * buffer geometry matches the active raster.  The gate is the
-	 * start_streaming format snapshot (qfmt), not dev->fmt, which may
-	 * already have followed a new source mode before the consumer
-	 * reallocates its buffers.  Mismatched frames are dropped; the
-	 * standby overlay pump (avmcv710-status.c) owns the output while
-	 * the mismatch holds.
-	 */
-	/* Standalone audio has no vb2 consumer to snapshot a buffer format
-	 * into qfmt; the default 1920x1080 would gate every 720p frame and
-	 * keep the PCM muted for the whole session.  Follow the live raster
-	 * when no video consumer is attached.
-	 */
-	if (!READ_ONCE(dev->video_streaming)) {
-		WRITE_ONCE(dev->qfmt_w, mode->w);
-		WRITE_ONCE(dev->qfmt_h, mode->h);
-	}
-
-	if (READ_ONCE(dev->qfmt_w) != mode->w ||
-	    READ_ONCE(dev->qfmt_h) != mode->h) {
 		p->fields_woven = 0;
 		atomic_inc(&p->dropped_frames);
 		return;
@@ -678,7 +646,7 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 	p->fields_woven = 0;
 	avmcv710_note_frame(p);
 	WRITE_ONCE(p->consecutive_valid, READ_ONCE(p->consecutive_valid) + 1);
-	avmcv710_deliver_frame(dev, p->frame, present);
+	avmcv710_deliver_frame(dev, p->frame, present, mode->w, mode->h);
 }
 
 void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count)

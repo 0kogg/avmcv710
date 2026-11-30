@@ -224,12 +224,7 @@ enum avmcv710_splash {
 	AVMCV710_SPLASH_NONE = 0,
 	AVMCV710_SPLASH_NO_SIGNAL,
 	AVMCV710_SPLASH_OUT_OF_RANGE,
-	AVMCV710_SPLASH_HDCP,
-	AVMCV710_SPLASH_CONTENT_PROTECTION,
 };
-
-/* RLE source + decoded length for one overlay bitmap. */
-const u32 *avmcv710_splash_bmp(enum avmcv710_splash kind, u32 *runs);
 
 struct avmcv710_buffer {
 	struct vb2_v4l2_buffer vb;	/* must be first */
@@ -244,29 +239,8 @@ struct avmcv710_device {
 	struct video_device vdev;
 	struct vb2_queue q;
 
-	/* Workers can publish or read fmt while stream_lock is held by vb2. */
-	struct mutex fmt_lock;
-	struct v4l2_pix_format fmt;	/* protected by fmt_lock */
-
-	/* Negotiated buffer geometry: what the consumer last asked S_FMT for.
-	 * The FPGA cannot scale, so when this differs from the live source
-	 * geometry the parser gates live frames out and the device shows the
-	 * vendor's "signal out of range" overlay (avmcv710_req_mismatch()).
-	 */
-	u32 qfmt_w, qfmt_h;	/* format the queued buffers were allocated
-				 * for (snapshot at start_streaming); the
-				 * parser delivery gate compares against
-				 * this, not against ->fmt, which may
-				 * already have followed a new source mode
-				 * while the consumer renegotiates
-				 */
-	/* Consumer accepted the live geometry at S_FMT ("leave unchanged"):
-	 * dev->fmt then follows a mid-stream source resolution change and
-	 * V4L2_EVENT_SOURCE_CHANGE makes the consumer renegotiate buffers.
-	 */
-	bool follow_source;
-	u32 req_w, req_h;
-	struct v4l2_fract req_tpf;
+	struct v4l2_pix_format fmt;	/* negotiated format, under stream_lock */
+	u32 qfmt_w, qfmt_h;		/* streaming layout, under urbs_lock */
 
 	/* serializes EP1 control traffic (I2C reads/writes are
 	 * command+response pairs and must stay atomic)
@@ -291,18 +265,14 @@ struct avmcv710_device {
 	/* ADV7604 telemetry poll (avmcv710-status.c). Armed only while streaming. */
 	spinlock_t sig_lock;		/* protects dev->sig */
 	struct avmcv710_signal sig;
+	u32 source_w, source_h;		/* last parser-locked raster, under sig_lock */
 	struct delayed_work status_work;
 	bool status_inited;		/* work initialized (probe err-path guard) */
 	u32 status_tick;		/* tick counter for the poll/pump cadence */
 
-	/* Standby overlay pump (avmcv710-status.c). splash_frame holds the
-	 * composited overlay at the negotiated geometry; sprite holds the
-	 * decoded 640x480 bitmap for the current kind.
-	 */
-	enum avmcv710_splash splash;		/* overlay currently shown */
-	enum avmcv710_splash splash_cached;	/* bitmap decoded into sprite */
-	u8 *splash_frame;		/* AVMCV710_FRAME_BPF composited overlay */
-	u8 *sprite;			/* AVMCV710_BMP_WORDS*4 decoded bitmap */
+	/* Standby overlay pump and its composited frame. */
+	enum avmcv710_splash splash;
+	u8 *splash_frame;
 	u32 splash_w, splash_h, splash_words;
 
 	/* ALSA capture PCM (avmcv710-audio.c): the parser pushes 0x58 audio
@@ -361,11 +331,7 @@ bool avmcv710_cvx8897_enabled(void);
 
 /* avmcv710-video.c */
 int avmcv710_video_register(struct avmcv710_device *dev);
-void avmcv710_source_change(struct avmcv710_device *dev);
-void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h);
-void avmcv710_get_format(struct avmcv710_device *dev, struct v4l2_pix_format *pix);
-void avmcv710_publish_geometry(struct avmcv710_device *dev, u32 w, u32 h);
-bool avmcv710_req_mismatch(struct avmcv710_device *dev, u32 w, u32 h);
+void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h);
 int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video);
 void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video);
 
@@ -374,6 +340,7 @@ int avmcv710_status_init(struct avmcv710_device *dev);
 void avmcv710_status_fini(struct avmcv710_device *dev);
 void avmcv710_status_start(struct avmcv710_device *dev);
 void avmcv710_status_stop(struct avmcv710_device *dev);
+void avmcv710_status_resume(struct avmcv710_device *dev);
 
 
 /* avmcv710-usb.c */
@@ -383,7 +350,8 @@ void avmcv710_usb_release(struct avmcv710_device *dev);
 /* avmcv710-parser.c */
 void avmcv710_parser_reset(struct avmcv710_device *dev);
 void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count);
-void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words);
+void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words,
+			    u32 width, u32 height);
 
 /* avmcv710-audio.c */
 int avmcv710_audio_init(struct avmcv710_device *dev);

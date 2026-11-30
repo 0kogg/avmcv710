@@ -1,11 +1,11 @@
 # Upstream readiness
 
-Status as of 2026-11-30: the driver builds cleanly against Linux 7.3.6,
-`checkpatch.pl --no-tree --no-signoff -f` reports **0 errors, 0 warnings** on
-all tracked C sources, `avmcv710.h`, `Kconfig` and `Makefile`, and both
-in-tree and out-of-tree builds succeed. A module built from this tree was
-loaded on real hardware and a 3 s ALSA capture completed without wedging
-the kernel.
+Fedora Linux 7.3.6 passed a standalone module build and an isolated DKMS
+build and install. On a CV710 bench setup, ALSA-only, video-only, and dual
+client sessions returned the device to idle after the last close. A 48 kHz
+tone and silent capture both ran at the correct audio pace. An event-aware
+V4L2 client recovered from 1080p60 to 720p60 and back, and capture resumed
+after HDMI signal loss. OBS rendered 1080p60 with source buffering on and off.
 
 ## Completed in the upstream pass
 
@@ -16,8 +16,9 @@ the kernel.
    make prefers for local builds.
 3. **MAINTAINERS and docs.** Added `MAINTAINERS` and
    `Documentation/admin-guide/media/avmcv710.rst`.
-4. **ALSA boundary.** Added `.sync_stop` and an in-flight notification
-   counter drained in `.hw_free`, outside the PCM stream mutex.
+4. **ALSA boundary.** Period notifications run independently of USB parsing.
+   `.hw_free` drains notifications outside the PCM stream mutex, and the
+   last capture client stopping releases the shared USB pipeline.
 5. **Endianness.** Kconfig restricts the driver to little-endian hosts.
 6. **Generated headers.** Checked in so no Python is needed at build time.
 
@@ -25,11 +26,8 @@ the kernel.
 
 - **Generated headers.** Already carry SPDX and provenance comments; pin the
   generator tool versions when preparing the final patch series.
-- **Hardware matrix.** Results are from one 1080p60 source; interlaced,
-  720p, 4K out-of-range and >48 kHz audio remain untested here.
+- **Hardware matrix.** Interlaced, 4K out-of-range and rates above 48 kHz
+  still need bench verification.
 - **Reviewer follow-ups.** Upstream may still ask for a single unified
   stop/start boundary instead of the double-URB-kill approach, and for
   kernel-doc on the public ops.
-
-This tree is checkpatch-clean, builds both in-tree and out-of-tree, and was
-smoke-tested on real hardware.
