@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-status.c - ADV7604 receiver telemetry polling and standby overlay.
+ * ADV7604 receiver telemetry polling and standby overlay.
  *
  * Polls the ADV7604 HDMI receiver core registers at a gentle 1 Hz cadence
  * while streaming to monitor TMDS lock, interlace flags, active geometry,
@@ -37,13 +37,15 @@
 /* The work ticks every 33 ms (~30 Hz).  The ADV7604 poll runs every 30th
  * tick (1 Hz, the gentle cadence chosen to avoid wedging EP1); the overlay
  * pump re-delivers every 3rd tick (~10 Hz) - enough to keep a static splash
- * flowing without memcpy-ing 4.6 MB at 30 Hz. */
+ * flowing without memcpy-ing 4.6 MB at 30 Hz.
+ */
 #define AVM_STATUS_PERIOD_MS	33
 #define AVM_POLL_EVERY		30
 #define AVM_SPLASH_EVERY	3
 
 /* Only show an overlay once the stream has been dead this long - short gaps
- * (mode re-lock, transient USB hiccup) must not flash the splash. */
+ * (mode re-lock, transient USB hiccup) must not flash the splash.
+ */
 #define AVM_SPLASH_IDLE_MS	250
 
 /* YUY2 limited-range black: Y=16, U=V=128 per macropixel. */
@@ -410,7 +412,8 @@ static void avm_status_work_fn(struct work_struct *work)
 
 	/* Back off the I2C poll cadence (~1 Hz -> ~0.33 Hz) when EP1 fails
 	 * repeatedly, while keeping the 33 ms tick so the 10 Hz standby
-	 * overlay pump never stutters. */
+	 * overlay pump never stutters.
+	 */
 	poll_every = (failures >= 3) ? (AVM_POLL_EVERY * 3) : AVM_POLL_EVERY;
 
 	if ((dev->status_tick % poll_every) == 0)
@@ -440,7 +443,8 @@ int avm_status_init(struct avm_device *dev)
 	dev->status_inited = true;
 
 	/* one AVM_FRAME_BPF scratch for the composited overlay, plus the
-	 * decoded 640x480 bitmap sprite */
+	 * decoded 640x480 bitmap sprite
+	 */
 	dev->splash_frame = kvzalloc(AVM_FRAME_BPF, GFP_KERNEL);
 	dev->sprite = kvzalloc(AVM_BMP_WORDS * 4, GFP_KERNEL);
 	if (!dev->splash_frame || !dev->sprite) {

@@ -96,7 +96,8 @@ static inline bool avm_audio_rate_valid(u32 rate)
 /* Streaming pipeline.  Latency = (urbs - 1) chunks of pre-buffering: each
  * chunk is 2 MB, so 4 URBs hold ~1 frame of slack at 1080p60 (~33 ms) while
  * still covering USB scheduling jitter.  6+ URBs pre-buffered ~2 frames and
- * showed up as visible latency in OBS. */
+ * showed up as visible latency in OBS.
+ */
 #define AVM_NUM_URBS		4
 /* Bootstrap control timeouts */
 #define AVM_BOOT_WRITE_TIMEOUT	2000
@@ -173,11 +174,13 @@ struct avm_parser {
 	 * populated on every frame examined by the parser worker; the
 	 * reconcile/present step uses ->target, which the tolerant branches set
 	 * to the observed word count.  Per-device: two adapters must not share
-	 * a static scratch mode. */
+	 * a static scratch mode.
+	 */
 	struct avm_mode meas;
 
 	/* liveness / pacing: last time real frame data was seen (diagnostic
-	 * stamp), and the rolling frame rate (used to answer g/s_parm) */
+	 * stamp), and the rolling frame rate (used to answer g/s_parm)
+	 */
 	ktime_t last_real_kt;
 	ktime_t fps_t0;
 	u32 fps_cnt;
@@ -201,7 +204,8 @@ struct avm_signal {
 	bool audio_locked;	/* HDMI 0x04 bit0 (PLL) && 0x18 bit0 (packets) */
 	/* True only for the current poll's successfully decoded InfoFrame.
 	 * The last-known-good rate is retained for logs, but must not pin
-	 * ALSA when telemetry is absent, stale or unreadable. */
+	 * ALSA when telemetry is absent, stale or unreadable.
+	 */
 	bool audio_rate_valid;
 	u32 audio_rate;		/* audio sample rate (Hz) from the Audio InfoFrame */
 	u32 w, h;		/* measured active geometry (12-bit, 0 = n/a) */
@@ -247,22 +251,26 @@ struct avm_device {
 	/* Negotiated buffer geometry: what the consumer last asked S_FMT for.
 	 * The FPGA cannot scale, so when this differs from the live source
 	 * geometry the parser gates live frames out and the device shows the
-	 * vendor's "signal out of range" overlay (avm_req_mismatch()). */
+	 * vendor's "signal out of range" overlay (avm_req_mismatch()).
+	 */
 	u32 qfmt_w, qfmt_h;	/* format the queued buffers were allocated
 				 * for (snapshot at start_streaming); the
 				 * parser delivery gate compares against
 				 * this, not against ->fmt, which may
 				 * already have followed a new source mode
-				 * while the consumer renegotiates */
+				 * while the consumer renegotiates
+				 */
 	/* Consumer accepted the live geometry at S_FMT ("leave unchanged"):
 	 * dev->fmt then follows a mid-stream source resolution change and
-	 * V4L2_EVENT_SOURCE_CHANGE makes the consumer renegotiate buffers. */
+	 * V4L2_EVENT_SOURCE_CHANGE makes the consumer renegotiate buffers.
+	 */
 	bool follow_source;
 	u32 req_w, req_h;
 	struct v4l2_fract req_tpf;
 
 	/* serializes EP1 control traffic (I2C reads/writes are
-	 * command+response pairs and must stay atomic) */
+	 * command+response pairs and must stay atomic)
+	 */
 	struct mutex ctrl_lock;
 
 	/* streaming */
@@ -289,7 +297,8 @@ struct avm_device {
 
 	/* Standby overlay pump (avmcv710-status.c). splash_frame holds the
 	 * composited overlay at the negotiated geometry; sprite holds the
-	 * decoded 640x480 bitmap for the current kind. */
+	 * decoded 640x480 bitmap for the current kind.
+	 */
 	enum avm_splash splash;		/* overlay currently shown */
 	enum avm_splash splash_cached;	/* bitmap decoded into sprite */
 	u8 *splash_frame;		/* AVM_FRAME_BPF composited overlay */
@@ -298,7 +307,8 @@ struct avm_device {
 
 	/* ALSA capture PCM (avmcv710-audio.c): the parser pushes 0x58 audio
 	 * payload bytes into the PCM DMA buffer. Published at registration
-	 * and cleared after the parser drains on disconnect. */
+	 * and cleared after the parser drains on disconnect.
+	 */
 	struct avm_audio *audio;
 
 	/* USB plumbing */
@@ -306,7 +316,8 @@ struct avm_device {
 
 	/* CVX8897 frame-rate converter (avmcv710-cvx8897.c).  The converter
 	 * worker runs on its own workqueue because programming it sleeps ~3 s
-	 * and must not stall the parser. */
+	 * and must not stall the parser.
+	 */
 	struct workqueue_struct *cvx_wq;
 	struct work_struct cvx_work;
 	u32 cvx_req_fps;	/* consumer-requested rate (0 = none) */
@@ -315,7 +326,8 @@ struct avm_device {
 
 	/* STREAMON watchdog (avmcv710-usb.c): a streaming pipe that stops
 	 * producing EP 0x83 data while URBs stay idle is the soft-reload
-	 * no-output symptom (silent FPGA, no halted endpoint to log). */
+	 * no-output symptom (silent FPGA, no halted endpoint to log).
+	 */
 	struct delayed_work watch_work;
 	unsigned long watch_started_j;	/* jiffies of the last STREAMON */
 	atomic64_t urb_chunks;	/* completed EP 0x83 chunks, any status */

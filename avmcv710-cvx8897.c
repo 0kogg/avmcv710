@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-cvx8897.c - CVX8897 hardware frame-rate converter.
+ * CVX8897 hardware frame-rate converter.
  *
  * The CVX8897 sits between the ADV7604 HDMI receiver and the capture path.
  * The vendor exposes it as the "Video Input Frame Rate" [60p]/[30p]/[50p]/
@@ -27,7 +27,8 @@
 /* PCA9539 GPIO expander (vendor CPCA9539A, 8-bit 0xE8).  CVX8897 uses port
  * 0: bit 4 = active-low reset, bit 3 = output enable.  Each pin's direction
  * lives in the config register (0x06/0x07, 1 = input) and its level in the
- * output register (0x02/0x03). */
+ * output register (0x02/0x03).
+ */
 #define AVM_PCA9539_ADDR	0x74
 #define AVM_PCA9539_REG_OUT0	0x02
 #define AVM_PCA9539_REG_CFG0	0x06
@@ -102,7 +103,8 @@ int avm_cvx8897_set_mode(struct avm_device *dev, bool converted)
 	if (!READ_ONCE(dev->streaming)) {
 		/* Never leave the converter held in reset on cancellation.
 		 * The pin is active low and a later native-mode request may
-		 * skip hardware restoration when cvx_prog_half is false. */
+		 * skip hardware restoration when cvx_prog_half is false.
+		 */
 		(void)avm_pca9539_set_gpio(dev, AVM_PCA9539_PIN_RESET, true);
 		return -ECANCELED;
 	}
@@ -276,7 +278,8 @@ static void avm_cvx_work(struct work_struct *work)
 		if (failures) {
 			/* A partially uploaded table is not a successfully
 			 * programmed mode; keep the cache unknown so the next
-			 * work tick retries restoration/programming. */
+			 * work tick retries restoration/programming.
+			 */
 			dev->cvx_prog_half = false;
 			dev_warn_ratelimited(&dev->udev->dev,
 					"cvx8897: %d/%u writes failed\n",
@@ -289,7 +292,8 @@ static void avm_cvx_work(struct work_struct *work)
 	}
 
 	/* Native passthrough.  The bootstrap leaves the converter native, so
-	 * there is nothing to do unless a previous stream selected half. */
+	 * there is nothing to do unless a previous stream selected half.
+	 */
 	if (!dev->cvx_prog_half)
 		return;
 	dev_info(&dev->udev->dev, "cvx8897: restoring native %ux%u@%u\n",

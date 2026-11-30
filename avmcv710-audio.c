@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-audio.c - ALSA capture PCM fed from the FX3 0x58 audio packets.
+ * ALSA capture PCM fed from the FX3 0x58 audio packets.
  *
  * The FPGA interleaves 0x58FFFF00-marked audio frames into the same EP 0x83
  * bulk stream as the C0/C1 video frames; the parser (avmcv710-parser.c)
@@ -192,7 +192,8 @@ static int avm_audio_pcm_close(struct snd_pcm_substream *subs)
 	 * inside snd_pcm_period_elapsed() waiting for that same mutex.  A
 	 * blocking stop in this callback deadlocks the two against each
 	 * other.  The pipeline is drained by vb2 STREAMOFF or disconnect,
-	 * both of which run outside ALSA's lock. */
+	 * both of which run outside ALSA's lock.
+	 */
 	spin_lock_irqsave(&a->lock, flags);
 	a->substream = NULL;
 	a->running = false;
@@ -254,7 +255,8 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 
 		spin_lock_irqsave(&a->lock, flags);
 		/* start the capture window clean: drop anything that was
-		 * in flight before the app said go */
+		 * in flight before the app said go
+		 */
 		a->base = 0;
 		a->running = true;
 		if (subs->runtime->dma_area)
@@ -269,7 +271,8 @@ static int avm_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 		 * or touch dev->stream_lock from inside an ALSA trigger: the
 		 * stream mutex is held here and the parser may be blocked in
 		 * snd_pcm_period_elapsed() on that mutex.  Hardware is parked
-		 * later by vb2 stop or disconnect, outside ALSA's lock. */
+		 * later by vb2 stop or disconnect, outside ALSA's lock.
+		 */
 		spin_lock_irqsave(&a->lock, flags);
 		a->running = false;
 		spin_unlock_irqrestore(&a->lock, flags);
@@ -372,7 +375,8 @@ static bool avm_audio_muted(struct avm_device *dev)
 
 	/* A locked video source with no detected HDMI audio packets is bus
 	 * noise, not capture audio.  Only apply this when telemetry is valid:
-	 * during the first poll the sink has no authoritative audio state. */
+	 * during the first poll the sink has no authoritative audio state.
+	 */
 	if (sig_valid && tmds_locked && !audio_locked)
 		return true;
 
@@ -389,7 +393,8 @@ static bool avm_audio_muted(struct avm_device *dev)
 		return true;
 
 	/* Watchdog: if no valid frame reached C1 for > 150 ms, mute immediately
-	 * before floating bus noise pours into the PCM buffer */
+	 * before floating bus noise pours into the PCM buffer
+	 */
 	idle = ktime_sub(ktime_get(), READ_ONCE(p->last_real_kt));
 	if (ktime_to_ms(idle) > 150)
 		return true;
@@ -399,6 +404,9 @@ static bool avm_audio_muted(struct avm_device *dev)
 
 void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 {
+	/* Pairs with the release in avm_audio_init(): do not observe a
+	 * partially initialised card from a concurrent parser push.
+	 */
 	struct avm_audio *a = smp_load_acquire(&dev->audio);
 	struct snd_pcm_runtime *rt;
 	struct snd_pcm_substream *subs;
@@ -515,7 +523,8 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 	/* ALSA expects one notification per pointer update.  A single packet
 	 * may cross several period boundaries, but calling period_elapsed()
 	 * repeatedly with the same final pointer is wrong and can wake the
-	 * reader multiple times for one buffer write. */
+	 * reader multiple times for one buffer write.
+	 */
 	if (rt->frame_bits && rt->period_size) {
 		u32 pbytes = frames_to_bytes(rt, rt->period_size);
 
@@ -527,8 +536,7 @@ void avm_audio_push(struct avm_device *dev, const u8 *src, u32 bytes)
 	if (warn_drift)
 		dev_warn_ratelimited(&dev->udev->dev,
 			"audio: capture negotiated %u Hz but the source sends %u Hz; "
-			"producer/consumer rates differ so capture latency will drift "
-			"(close and reopen the capture to resync)\n",
+			"producer/consumer rates differ so capture latency will drift (close and reopen the capture to resync)\n",
 			app_rate, src_rate);
 
 	/*
@@ -599,6 +607,9 @@ int avm_audio_init(struct avm_device *dev)
 	if (ret < 0)
 		goto err_card;
 
+	/* Publish only after the card is fully registered; paired with the
+	 * acquire loads in push/log_status and the teardown in fini().
+	 */
 	smp_store_release(&dev->audio, a);
 	dev_info(&dev->udev->dev,
 		 "ALSA capture PCM registered (S16LE stereo, source-paced 32 to 192 kHz)\n");
@@ -638,6 +649,7 @@ void avm_audio_fini(struct avm_device *dev)
 /* VIDIOC_LOG_STATUS telemetry: the drift and overrun numbers live here. */
 void avm_audio_log_status(struct avm_device *dev)
 {
+	/* Pairs with the store-release in avm_audio_init(). */
 	struct avm_audio *a = smp_load_acquire(&dev->audio);
 	unsigned long flags;
 	u64 produced, missed, overruns;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-usb.c - USB probe / disconnect and URB streaming pipeline.
+ * USB probe / disconnect and URB streaming pipeline.
  *
  * Streaming model:
  *   - STREAMON (avm_start_streaming in video.c) allocates AVM_NUM_URBs URBs,
@@ -69,7 +69,8 @@ void avm_return_buffers(struct avm_device *dev, enum vb2_buffer_state state)
 }
 
 /* Final teardown - called from the vdev release callback, i.e. only after
- * every open file handle on the video node has been closed. */
+ * every open file handle on the video node has been closed.
+ */
 void avm_usb_release(struct avm_device *dev)
 {
 	avm_status_fini(dev);
@@ -119,7 +120,8 @@ static void avm_parse_work(struct work_struct *work)
 	}
 
 	/* Resubmit (only while streaming).  Dead URBs just drop here; the
-	 * stop path kills whatever is anchored and frees the rest. */
+	 * stop path kills whatever is anchored and frees the rest.
+	 */
 	list_for_each_entry_safe(u, tmp, &batch, done) {
 		int ret;
 
@@ -164,7 +166,8 @@ static void avm_parse_work(struct work_struct *work)
 		if (ret) {
 			/* endpoint halted / disconnect: leave it unanchored
 			 * and unarmed; the pipeline simply goes quiet and
-			 * stop_streaming() reclaims the buffer. */
+			 * stop_streaming() reclaims the buffer.
+			 */
 			usb_unanchor_urb(u->urb);
 		}
 	}
@@ -174,7 +177,8 @@ static void avm_parse_work(struct work_struct *work)
  * completion is chained, errors included: the worker decides whether to
  * parse (clean chunks only) and to resubmit (while streaming, up to a retry
  * cap).  A single transient bulk error must not silently shrink the URB
- * pool until the stream dies. */
+ * pool until the stream dies.
+ */
 static void avm_urb_complete(struct urb *urb)
 {
 	struct avm_urb *u = urb->context;
@@ -183,7 +187,8 @@ static void avm_urb_complete(struct urb *urb)
 
 	/* A completed EP 0x83 chunk means the FPGA produced data (even an
 	 * errored completion broke the silence - the watchdog keys off
-	 * completions, not successful payloads). */
+	 * completions, not successful payloads).
+	 */
 	atomic64_inc(&dev->urb_chunks);
 
 	u->err = urb->status != 0;
@@ -228,14 +233,13 @@ fail:
 	/* Free index i itself too: the loop below starts at i, so the
 	 * entry whose kmalloc/usb_alloc_urb failed (parse_buf allocated,
 	 * urb NULL, or both) is reclaimed instead of leaking its 2 MB
-	 * parse_buf on the heap forever. */
+	 * parse_buf on the heap forever.
+	 */
 	for (; i >= 0; i--) {
 		struct avm_urb *u = &dev->urbs[i];
 
-		if (u->urb) {
-			usb_free_urb(u->urb);
-			u->urb = NULL;
-		}
+		usb_free_urb(u->urb);
+		u->urb = NULL;
 		kfree(u->parse_buf);
 		u->parse_buf = NULL;
 		u->transfer = NULL;
@@ -250,10 +254,8 @@ static void avm_free_urbs(struct avm_device *dev)
 	for (i = 0; i < AVM_NUM_URBS; i++) {
 		struct avm_urb *u = &dev->urbs[i];
 
-		if (u->urb) {
-			usb_free_urb(u->urb);
-			u->urb = NULL;
-		}
+		usb_free_urb(u->urb);
+		u->urb = NULL;
 		kfree(u->parse_buf);
 		u->parse_buf = NULL;
 		u->transfer = NULL;
@@ -271,7 +273,7 @@ static int avm_usb_probe(struct usb_interface *intf,
 	if (intf->cur_altsetting->desc.bInterfaceNumber != 0)
 		return -ENODEV;
 
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	dev = kzalloc_obj(*dev, GFP_KERNEL);
 	if (!dev)
 		return -ENOMEM;
 
@@ -298,7 +300,8 @@ static int avm_usb_probe(struct usb_interface *intf,
 
 	/* Single-threaded, unbounded: parser runs are serialized and never
 	 * block a CPU-bound worker pool; explicit flags keep newer kernels
-	 * from warning about an ambiguous per-cpu/unbound workqueue. */
+	 * from warning about an ambiguous per-cpu/unbound workqueue.
+	 */
 	dev->wq = alloc_ordered_workqueue("avmcv710", WQ_MEM_RECLAIM);
 	if (!dev->wq) {
 		ret = -ENOMEM;
@@ -369,7 +372,8 @@ static int avm_usb_probe(struct usb_interface *intf,
 		goto err_wq;
 
 	/* STREAMON watchdog: armed before registration (queue_work only
-	 * below, once all failure paths are gone), cancelled on disconnect. */
+	 * below, once all failure paths are gone), cancelled on disconnect.
+	 */
 	atomic64_set(&dev->urb_chunks, 0);
 	INIT_DELAYED_WORK(&dev->watch_work, avm_watchdog);
 
@@ -384,7 +388,8 @@ static int avm_usb_probe(struct usb_interface *intf,
 
 	/* Set intfdata only once every fallible step passed: a probe that
 	 * fails after this point must not leave intfdata pointing at a
-	 * freed dev (disconnect would dereference a dangling pointer). */
+	 * freed dev (disconnect would dereference a dangling pointer).
+	 */
 	usb_set_intfdata(intf, dev);
 
 	dev_info(&udev->dev,
@@ -429,7 +434,8 @@ static void avm_watchdog(struct work_struct *work)
 	mutex_lock(&dev->stream_lock);
 	chunks = atomic64_read(&dev->urb_chunks);
 	/* The timer runs from probe; a stream that started <5 s ago has not
-	 * had a full sample window yet. */
+	 * had a full sample window yet.
+	 */
 	if (dev->streaming &&
 	    time_before(jiffies, dev->watch_started_j + 5 * HZ)) {
 		dev->watch_last_chunks = chunks;
@@ -443,9 +449,7 @@ static void avm_watchdog(struct work_struct *work)
 				dev->watch_silent = true;
 				dev->watch_silent_at = ktime_get_seconds();
 				dev_warn(&dev->udev->dev,
-					 "watchdog: STREAMON but no EP0x83 chunk "
-					 "completed for 5 s - silent FPGA after "
-					 "a soft reload? Replug the device\n");
+					 "watchdog: STREAMON with no data for 5s; replug the device\n");
 				if (auto_reset) {
 					dev_info(&dev->udev->dev,
 						 "watchdog: auto_reset enabled; queueing USB interface reset\n");

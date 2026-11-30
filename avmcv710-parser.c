@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-parser.c - framing parser for the CV710 bulk stream.
+ * framing parser for the CV710 bulk stream.
  *
  * Port of Device::onFrameData from the reverse-engineered userspace driver
  * (see cv710userspace PROTOCOL.md), hardened for kernel context:
@@ -86,7 +86,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 		 * observed word count, so a tolerant match locks exactly on
 		 * the size that actually arrived (AVM_MAX_FRAME_WORDS bounds
 		 * it on the accumulation path).  No shared static: two
-		 * adapters on one host must not race their measurement. */
+		 * adapters on one host must not race their measurement.
+		 */
 		struct avm_mode *m = &dev->parser.meas;
 		bool interlaced = hw_interlaced || sig.interlaced;
 		bool progressive_match = false;
@@ -95,7 +96,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 		 * than the word-count heuristic: 1280x800p (512,000 words)
 		 * and 1360x768p (522,240 words) fall inside the 1080i field
 		 * band and used to be forced into interlaced mode, then
-		 * dropped by the exact-size gate forever. */
+		 * dropped by the exact-size gate forever.
+		 */
 		if (!hw_interlaced && sig.w > 0 && sig.h > 0) {
 			u64 expected = (u64)sig.w * sig.h / 2;
 			u64 tol = expected / 50 + 64;
@@ -108,7 +110,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 		 * the distinctive per-field word counts of the standard
 		 * interlaced modes still identify a field stream - otherwise
 		 * a 1080i field would be misclassified as a 1920x540
-		 * progressive frame (same guard as the userspace driver). */
+		 * progressive frame (same guard as the userspace driver).
+		 */
 		if (!interlaced && !progressive_match &&
 		    avm_looks_interlaced_words(words)) {
 			interlaced = true;
@@ -123,7 +126,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 			 * raster whose word count matches exactly what the
 			 * FPGA is sending, trust the receiver.  The guard
 			 * above keeps genuine 1080i/576i/480i fields
-			 * interlaced. */
+			 * interlaced.
+			 */
 			u64 expected = (u64)sig.w * sig.h / 2;
 			u64 tol = expected / 50 + 64;
 
@@ -144,7 +148,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 				 * standard-mode table entries, and it is
 				 * what avm_handle_frame_end() gates on.
 				 * The full woven frame is built separately
-				 * by avm_weave_field(). */
+				 * by avm_weave_field().
+				 */
 				m->target = sig.w * field_h / 2;
 				m->name = "meas-i";
 				m->interlaced = true;
@@ -153,7 +158,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 
 			/* Derivation failed (non-exact timing): trust the
 			 * receiver's geometry, converted to field words -
-			 * same fallback as the userspace driver. */
+			 * same fallback as the userspace driver.
+			 */
 			if (sig.h > 0) {
 				u32 field_h = (sig.h <= 700) ? sig.h
 							     : (sig.h / 2);
@@ -168,7 +174,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 					/* target is the nominal field word
 					 * count so avm_reconcile_frame() pads
 					 * short fields and truncates overruns
-					 * to stride_words * field_lines. */
+					 * to stride_words * field_lines.
+					 */
 					m->target = (u32)expected;
 					m->name = "meas-i";
 					m->interlaced = true;
@@ -185,7 +192,8 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 				/* target is the nominal frame word count
 				 * (w * h / 2) so avm_reconcile_frame() pads
 				 * short frames and truncates overruns to the
-				 * negotiated V4L2 sizeimage. */
+				 * negotiated V4L2 sizeimage.
+				 */
 				m->target = (u32)expected;
 				m->name = "meas-p";
 				m->interlaced = false;
@@ -201,15 +209,21 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 		/* Resolution-switch desync guard (mirrors cv710userspace): if
 		 * a locked receiver reports a valid width that contradicts this
 		 * fallback mode (e.g. a 1920x480 partial frame of 460,800 words
-		 * matching 1280x720), reject the mismatching width. */
+		 * matching 1280x720), reject the mismatching width.
+		 */
 		if (sig.valid && sig.tmds_locked && sig.w >= 320 &&
 		    sig.w != m->w)
 			continue;
 
 		switch (m->h) {
 		case 1080:
-			if (m->interlaced) { lo = 510000; hi = 524000; }
-			else               { lo = 1000000; hi = 1050000; }
+			if (m->interlaced) {
+				lo = 510000;
+				hi = 524000;
+			} else {
+				lo = 1000000;
+				hi = 1050000;
+			}
 			break;
 		case 720:
 			if (words >= 440000 && words <= 480000)
@@ -218,12 +232,22 @@ static const struct avm_mode *avm_detect_mode(struct avm_device *dev,
 				return m;
 			continue;
 		case 576:
-			if (m->interlaced) { lo =  98000; hi = 110000; }
-			else               { lo = 195000; hi = 220000; }
+			if (m->interlaced) {
+				lo = 98000;
+				hi = 110000;
+			} else {
+				lo = 195000;
+				hi = 220000;
+			}
 			break;
 		default: /* 480 */
-			if (m->interlaced) { lo =  80000; hi =  92000; }
-			else               { lo = 160000; hi = 185000; }
+			if (m->interlaced) {
+				lo = 80000;
+				hi = 92000;
+			} else {
+				lo = 160000;
+				hi = 185000;
+			}
 			break;
 		}
 		if (words >= lo && words <= hi)
@@ -274,11 +298,13 @@ void avm_parser_reset(struct avm_device *dev)
 	p->target_words = 0;
 	/* Keep mode_serial monotonic across STREAMOFF/STREAMON so a new stream's
 	 * first locked mode never aliases dev->cvx_prog_serial from an earlier
-	 * stream. */
+	 * stream.
+	 */
 	WRITE_ONCE(p->mode_serial, READ_ONCE(p->mode_serial) + 1);
 	p->frame_sequence = 0;
 	/* stamp a fresh stream as live; the overlay pump (avmcv710-status.c)
-	 * uses last_real_kt to tell "real video flowing" from "show a splash" */
+	 * uses last_real_kt to tell "real video flowing" from "show a splash"
+	 */
 	p->last_real_kt = ktime_get();
 	p->fps_t0 = 0;
 	p->fps_cnt = 0;
@@ -320,13 +346,15 @@ static void avm_note_frame(struct avm_parser *p)
 			if (fps > 240)
 				fps = 0; /* bogus: let it settle */
 			/* Drop a single-count flap (window phase noise on a
-			 * steady source); a real change is always >= 2. */
+			 * steady source); a real change is always >= 2.
+			 */
 			if (!cur || fps > cur + 1 || fps + 1 < cur)
 				p->measured_fps = fps;
 			p->fps_cnt = 0;
 			p->fps_t0 = 0;
 			/* A fresh rate snapshot may let the CVX8897 converter
-			 * decide (it needs the input rate). */
+			 * decide (it needs the input rate).
+			 */
 			avm_cvx8897_kick(container_of(p, struct avm_device,
 						     parser));
 		}
@@ -351,7 +379,8 @@ void avm_deliver_frame(struct avm_device *dev, const u8 *src, u32 words)
 		dev->pending_bufs--;
 		/* Advance the sequence under the same lock that pops the
 		 * buffer so two concurrent deliverers cannot stamp duplicate
-		 * sequence numbers. */
+		 * sequence numbers.
+		 */
 		buf->vb.sequence = p->frame_sequence++;
 	}
 	spin_unlock_irqrestore(&dev->urbs_lock, flags);
@@ -511,7 +540,8 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 	const struct avm_mode *mode;
 	bool mode_w_changed = true;
 	/* The FPGA's own C0 scan-mode flag (b2 & 0x80) is the authoritative
-	 * interlace source; the status worker's STDI bit is the fallback. */
+	 * interlace source; the status worker's STDI bit is the fallback.
+	 */
 	bool interlaced;
 	u32 present;
 	unsigned long flags;
@@ -531,7 +561,8 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 
 	if (sig_valid && !tmds_locked) {
 		/* TMDS unlocked: free-run or bus noise, not real video.
-		 * Drop and do not refresh last_real_kt so the standby overlay shows. */
+		 * Drop and do not refresh last_real_kt so the standby overlay shows.
+		 */
 		p->fields_woven = 0;
 		atomic_inc(&p->dropped_frames);
 		WRITE_ONCE(p->consecutive_valid, 0);
@@ -550,7 +581,8 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 
 	/* Real video data reached a recognizable frame: refresh the liveness
 	 * stamp (diagnostic; a dying input stops updating it, transitional
-	 * drops still count as live data). */
+	 * drops still count as live data).
+	 */
 	WRITE_ONCE(p->last_real_kt, ktime_get());
 	WRITE_ONCE(p->clock_recovering, false);
 
@@ -570,7 +602,8 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 		if (p->pending_count >= 4) {
 			/* Cross-context writers: avm_live_geometry() (ioctl)
 			 * and the cvx8897 worker READ_ONCE these, so the
-			 * parser must publish them atomically. */
+			 * parser must publish them atomically.
+			 */
 			WRITE_ONCE(p->active_w, mode->w);
 			WRITE_ONCE(p->active_h, mode->h);
 			WRITE_ONCE(p->active_interlaced, mode->interlaced);
@@ -613,7 +646,8 @@ static void avm_handle_frame_end(struct avm_device *dev, u32 frame_words)
 	/* Standalone audio has no vb2 consumer to snapshot a buffer format
 	 * into qfmt; the default 1920x1080 would gate every 720p frame and
 	 * keep the PCM muted for the whole session.  Follow the live raster
-	 * when no video consumer is attached. */
+	 * when no video consumer is attached.
+	 */
 	if (!READ_ONCE(dev->video_streaming)) {
 		WRITE_ONCE(dev->qfmt_w, mode->w);
 		WRITE_ONCE(dev->qfmt_h, mode->h);
@@ -859,7 +893,8 @@ void avm_parser_feed(struct avm_device *dev, u32 *d, u32 count)
 					p->in_audio_padding = true;
 				} else {
 					/* payload spills into the next chunk:
-					 * feed the part we have, resume above */
+					 * feed the part we have, resume above
+					 */
 					avm_audio_push(dev,
 						(const u8 *)(d + i),
 						avail * 4);

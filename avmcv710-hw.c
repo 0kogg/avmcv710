@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-hw.c - device bring-up over the FX3 control pipe (EP1).
+ * device bring-up over the FX3 control pipe (EP1).
  *
  * The FPGA and the two video chips live behind the Cypress FX3's I2C
  * bridge, spoken over bulk EP1 OUT/IN.  The bootstrap table in
@@ -20,7 +20,8 @@
 /* Bulk EP1 primitives.  len must be <= 512 (fits one max-packet TLP
  * group).  Bootstrap uses generous timeouts; live status reads use the
  * same 500 ms the userspace driver does so a wedged control pipe cannot
- * stall the poll worker for seconds. */
+ * stall the poll worker for seconds.
+ */
 /*
  * usb_bulk_msg() needs a DMA-able buffer: callers routinely pass stack
  * arrays, which are vmalloc'd under CONFIG_VMAP_STACK.  Bounce every EP1
@@ -237,7 +238,8 @@ int avm_bootstrap(struct avm_device *dev)
 
 		/* Never feed the 2048-byte scratch more than it holds: a
 		 * regenerated trace with an oversized entry would overrun
-		 * the stack/heap buffer below (today's table max is 512). */
+		 * the stack/heap buffer below (today's table max is 512).
+		 */
 		if (WARN_ON_ONCE(c->len > 2048)) {
 			ret = -EINVAL;
 			break;

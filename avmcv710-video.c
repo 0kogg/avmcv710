@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * avmcv710-video.c - V4L2 capture node for the CV710.
+ * V4L2 capture node for the CV710.
  *
  * A single video capture device: YUY2, auto-detected resolution.  The
  * framing parser delivers whichever geometry the source locks (via the
@@ -54,7 +54,8 @@ static int avm_querycap(struct file *file, void *fh,
 	usb_make_path(dev->udev, cap->bus_info, sizeof(cap->bus_info));
 	/* NOTE: V4L2_CAP_TIMEPERFRAME must NOT appear here - it aliases
 	 * V4L2_CAP_VIDEO_CAPTURE_MPLANE (both are 0x1000) and would make
-	 * tools probe a Multiplanar queue we do not provide. */
+	 * tools probe a Multiplanar queue we do not provide.
+	 */
 	cap->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
 			   V4L2_CAP_READWRITE;
 	cap->capabilities = cap->device_caps | V4L2_CAP_DEVICE_CAPS;
@@ -76,7 +77,8 @@ static int avm_enum_fmt(struct file *file, void *fh,
  * input, so double a short (< 700) measured height.
  *
  * The receiver poll (avmcv710-status.c) publishes the same geometry so the
- * parser fallback and the format negotiation agree. */
+ * parser fallback and the format negotiation agree.
+ */
 void avm_live_geometry(struct avm_device *dev, u32 *w, u32 *h)
 {
 	u32 ww = 0, hh = 0;
@@ -204,7 +206,8 @@ static int avm_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	/* G_FMT is observational.  Rewriting dev->fmt here used to undo a
 	 * successful S_FMT (req_w/req_h stayed at the negotiated size while
 	 * fmt moved to the live raster), giving the parser and the splash
-	 * worker two different strides on the same queue. */
+	 * worker two different strides on the same queue.
+	 */
 	mutex_lock(&dev->fmt_lock);
 	f->fmt.pix = dev->fmt;
 	mutex_unlock(&dev->fmt_lock);
@@ -764,7 +767,8 @@ int avm_pipeline_start(struct avm_device *dev, bool is_video)
 
 	/* Now that the FPGA is producing, arm the receiver telemetry poll
 	 * (avmcv710-status.c).  Arming here, not in probe, is what keeps
-	 * the ADV7604 I2C off the idle link (polling an idle FX3 wedged EP1). */
+	 * the ADV7604 I2C off the idle link (polling an idle FX3 wedged EP1).
+	 */
 	avm_status_start(dev);
 
 	dev_dbg(&dev->udev->dev, "streaming: %u URBs submitted\n",
@@ -779,7 +783,8 @@ err:
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	flush_workqueue(dev->wq);
 	/* A worker that had already passed its resubmit check can anchor a
-	 * URB after the first kill; disarm that straggler too. */
+	 * URB after the first kill; disarm that straggler too.
+	 */
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	if (is_video)
 		avm_return_buffers(dev, VB2_BUF_STATE_QUEUED);
@@ -807,7 +812,8 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 	 * parser/status worker for several milliseconds.  Wait for those
 	 * deliveries before returning, even when audio keeps the hardware
 	 * running: vb2 reclaims still-active buffers after stop_streaming()
-	 * returns and could otherwise free memory under the memcpy. */
+	 * returns and could otherwise free memory under the memcpy.
+	 */
 	if (is_video)
 		flush_workqueue(dev->wq);
 
@@ -822,7 +828,8 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 
 	/* Cancel the receiver telemetry poll and CVX8897 worker first: both
 	 * stop as soon as streaming clears, and this waits out any in-flight
-	 * EP1 I2C transaction before we park the FPGA below. */
+	 * EP1 I2C transaction before we park the FPGA below.
+	 */
 	avm_status_stop(dev);
 	cancel_work_sync(&dev->cvx_work);
 
@@ -839,7 +846,8 @@ void avm_pipeline_stop(struct avm_device *dev, bool is_video)
 
 	/* Kill in-flight URBs, then wait for parser work to finish.  ALSA
 	 * callbacks no longer call into this function, so the workqueue is
-	 * never flushed from one of its own workers. */
+	 * never flushed from one of its own workers.
+	 */
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	flush_workqueue(dev->wq);
 
