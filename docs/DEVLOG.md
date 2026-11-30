@@ -1259,3 +1259,15 @@ parameter during capture and verify restoration. Stop during a reset
 delay and during a table upload, then restart and check that the
 converter can restore or reprogram without waiting out the reset delays
 during STREAMOFF.
+
+### 2026-11-30 — ALSA ring copy latency and start ordering
+
+The non-atomic PCM callbacks, parser and silence work use a mutex for
+the ring state and copies. A fresh START clears the ring and sets the
+cursor before enabling pushes or submitting transfers. Failed startup
+clears the running state. The existing hw_free drain still precedes DMA
+buffer release.
+
+Hardware acceptance: start standalone ALSA and combined video/audio
+capture, stop and immediately restart, and exercise pause/resume and
+unplug with the PCM open.
