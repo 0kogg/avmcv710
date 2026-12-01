@@ -58,7 +58,7 @@ specific behavior backed by the evidence in its row.
 | CVX8897 tables | [Table dispatch](../avmcv710-cvx8897.c#L148), [upload and reset](../avmcv710-cvx8897.c#L98) | Both binaries name the same 14 native/half-rate families. macOS `Device::setupScaler` selects CVX8897 modes from scan, raster and cadence. | Match on named families. Register equality and app selection for every mode **unproven**. Linux maps 1366x768 to the 1360x768 table. | Keep the existing tables and cancellation/runtime-disable recovery. |
 | Audio sample rate | [InfoFrame and clock recovery](../avmcv710-status.c#L72), [ALSA source constraint](../avmcv710-audio.c#L176) | macOS estimates rate from HDMI clock recovery on audio-change processing, pin init and rate queries. Windows RECentral rebuilds its graph after a successful nonzero source-rate query differs from graph rate. | Match on detecting nominal HDMI rates from clock recovery. Exact Windows selector and macOS open-pin renegotiation **unproven**. Linux gives explicit InfoFrame rates priority. | Use clock recovery when there is no explicit rate. Only negotiate a new PCM rate at client open/configuration. |
 | Watchdog and soft reload | [Probe retries](../avmcv710-usb.c#L377), [watchdog](../avmcv710-usb.c#L474) | macOS resets pipes during interface selection and init and defines separate EP1 and FX3 DMA reset commands. Windows has kernel timers but no matching INF recovery setting. | Silent-pipe watchdog, probe -110 and warm rebind recovery **unproven**. | Keep the Linux watchdog and optional queued USB reset. Hardware check remains open. |
-| Module defaults | [CVX8897](../avmcv710-cvx8897.c#L198), [ALSA](../avmcv710-audio.c#L53), [auto-reset](../avmcv710-usb.c#L461) | Windows INF configures `ENABLE_AUDIO_CAP=0`, `AUDIO_ENDIAN=0`, queue depths and scaler keys. Meaning of `ENABLE_AUDIO_CAP` for standard HDMI audio pin availability is unproven. Windows `Fps="30"` is a RECentral recording preset. The macOS `CVX8897` identifier establishes presence only. | Justified divergence for OS-specific controls and defaults. | Keep `cvx8897=0`, `avm_audio=1`, `avm_audio_index=-1`, `avm_audio_id=AVMCV710`, `auto_reset=0`. |
+| Module defaults | [CVX8897](../avmcv710-cvx8897.c#L198), [ALSA](../avmcv710-audio.c#L53), [auto-reset](../avmcv710-usb.c#L461) | Windows INF configures `ENABLE_AUDIO_CAP=0`, `AUDIO_ENDIAN=0`, queue depths and scaler keys. Meaning of `ENABLE_AUDIO_CAP` for standard HDMI audio pin availability is unproven. Windows `Fps="30"` is a RECentral recording preset. The macOS `CVX8897` identifier establishes presence only. | Justified divergence for OS-specific controls and defaults. | Keep `cvx8897=1` (temporary default pending hardware validation; runtime 0 restores native), `avm_audio=1`, `avm_audio_index=-1`, `avm_audio_id=AVMCV710`, `auto_reset=0`. |
 
 ---
 
@@ -1452,3 +1452,20 @@ timing transitions, switch 1080p↔720p and progressive↔interlaced during
 capture, and compare EP1/EP 0x83 activity after a warm module rebind
 with the cold-start trace. Check the audio cases in the previous entry
 and compare raster/cadence for default bypass and opt-in conversion.
+
+### 2026-12-01 — CVX8897 enabled by default (temporary)
+
+At the user's request the `cvx8897` module parameter now defaults to 1 while
+the converter is being validated on hardware. A client that requests roughly
+half the source rate through `VIDIOC_S_PARM` programs the converter; other
+requests leave it in native passthrough. `VIDIOC_ENUM_FRAMEINTERVALS` now
+offers the native rate plus the eligible half rate when a converter table
+exists (for example 60/30 or 50/25 progressive). This does NOT add arbitrary
+frame rates: the menu is still {native, native/2}, and interlaced or 24p
+sources with no table still offer only the native rate. Setting the parameter
+to 0 at load or runtime remains a full opt-out and restores native mode.
+
+Hardware acceptance: verify 60p→30p and 50p→25p, confirm that writing 0 during
+capture restores the native rate, and check that interlaced and 24p sources
+still enumerate only their native rate. If any of those fail, revert the
+default to 0 rather than widening the fps menu.

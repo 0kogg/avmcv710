@@ -188,17 +188,18 @@ const u8 *avmcv710_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb, bool inter
 }
 
 /*
- * Frame-rate conversion is opt-in.  The decision needs the *input* rate (to
- * tell "half the source" from "the source rate"), and Stage 0 runs no ADV7604
- * poll, so it is inferred from the delivered rate while the converter is
- * native.  0 = leave the converter alone (default); 1 = follow s_parm and
- * halve the rate when the consumer asks for about half the source rate.
- * Writable at runtime via /sys/module/avmcv710/parameters/cvx8897.
+ * Frame-rate conversion is on by default while it is being validated on
+ * hardware.  The decision needs the *input* rate (to tell "half the source"
+ * from "the source rate"), and Stage 0 runs no ADV7604 poll, so it is inferred
+ * from the delivered rate while the converter is native.  1 = follow s_parm
+ * and halve the rate when the consumer asks for about half the source rate;
+ * 0 = leave the converter alone (runtime opt-out).  Writable at runtime via
+ * /sys/module/avmcv710/parameters/cvx8897.
  */
-static int cvx8897;
+static int cvx8897 = 1;
 module_param(cvx8897, int, 0644);
 MODULE_PARM_DESC(cvx8897,
-	"CVX8897 frame-rate conversion: 1=on, 0=off (default)");
+	"CVX8897 frame-rate conversion: 1=on (default), 0=off");
 
 bool avmcv710_cvx8897_enabled(void)
 {

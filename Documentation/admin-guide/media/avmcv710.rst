@@ -15,10 +15,13 @@ named ``AVMCV710``.
 Module parameters
 =================
 
-``cvx8897`` (int, default 0)
+``cvx8897`` (int, default 1)
 	Enable the CVX8897 hardware frame-rate converter. When enabled, a
 	request for roughly half the source rate through ``VIDIOC_S_PARM``
-	engages it. Off by default so the full source rate is always available.
+	engages it, and ``VIDIOC_ENUM_FRAMEINTERVALS`` offers the native rate
+	plus that half rate when a converter table exists (for example 60/30
+	or 50/25). Enabled by default while the converter is validated on
+	hardware; set to 0 at load or runtime to keep it in native passthrough.
 
 ``avm_audio`` (bool, default 1)
 	Register the ALSA capture PCM. Set to 0 for video-only operation.
