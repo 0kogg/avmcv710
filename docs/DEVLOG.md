@@ -1284,3 +1284,15 @@ unplug while streaming on a USB 3 host.
 Final video-device release defensively cancels the watchdog. The
 status worker explicitly snapshots the overlay state and tick counter
 and discards an unused receiver-lock local.
+
+### 2026-12-01 — C1 trailer validation
+
+In `libC877Driver.dylib` from `RECentralMAC.dmg`,
+`ParseAVerData::updateVideoEndInfo` (`0x6a30`) adds trailer bytes 0–3 and
+`0xC1` modulo 256, compares the sum with byte 4 and compares byte 0 with
+the stored frame sequence. Byte 1 participates only in the checksum.
+
+The kernel now accepts any byte 1 value that passes the checksum and
+sequence checks. The split-transfer hold, clock-recovery drop and
+frame-size validation and reconciliation still apply. Hardware verification
+is pending.

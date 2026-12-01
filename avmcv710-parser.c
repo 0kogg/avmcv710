@@ -807,8 +807,8 @@ void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count)
 			b4 = t2 & 0xFF;
 			expected = (tb0 + tb1 + tb2 + tb3 - 0x3F) & 0xFF;
 
-			trailer_valid = (tb1 == 0x02 && expected == b4 &&
-					 (!p->have_seq || tb0 == p->last_seq));
+			trailer_valid = expected == b4 &&
+					(!p->have_seq || tb0 == p->last_seq);
 
 			/* FPGA HDMI clock/PLL recovering flag (tb2 bit 4): drop. */
 			if (trailer_valid && (tb2 & 0x10)) {
