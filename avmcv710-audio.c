@@ -12,10 +12,10 @@
  *       audioBytes = ((raw >> 16) & 0xFF) << 8 | ((raw >> 24) & 0xFF)
  *     valid range 512..8192 bytes, 4-byte aligned (payload is word-sized)
  *   - the payload is packed S16LE stereo at the HDMI audio clock.  The
- *     source's real rate comes from the Audio InfoFrame (read by the status
- *     poll and published in avmcv710_signal.audio_rate); the sink advertises
- *     the seven HDMI rates from 32 to 192 kHz. avmcv710_audio_pcm_open() pins
- *     the source rate because the FPGA does not resample
+ *     status poll publishes the source rate from the Audio InfoFrame or
+ *     HDMI clock recovery. The sink advertises seven HDMI rates from 32 to
+ *     192 kHz. avmcv710_audio_pcm_open() pins a known source rate because
+ *     the FPGA does not resample
  *   - payload is followed by 0xAA5555AA padding until the next marker
  *
  * Sink model (snd-usb-audio style): the parser worker copies payload bytes

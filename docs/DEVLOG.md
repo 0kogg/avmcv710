@@ -1296,3 +1296,20 @@ The kernel now accepts any byte 1 value that passes the checksum and
 sequence checks. The split-transfer hold, clock-recovery drop and
 frame-size validation and reconciliation still apply. Hardware verification
 is pending.
+
+### 2026-12-01 — HDMI audio clock recovery
+
+The macOS CV710 driver reads the receiver's HDMI audio clock in its
+audio-change handler and when it initializes the audio pin. Linux now
+uses a read-only clock estimate when HDMI video and audio are locked
+and the Audio InfoFrame supplies no usable explicit rate. The driver
+checks packet presence and clock stability, then selects the nearest
+supported nominal rate within the vendor estimator's 5 kHz window.
+An explicit InfoFrame rate still takes priority. Failed reads and
+unstable measurements keep the last rate for telemetry and clear its
+validity for new PCM negotiation. Applications keep their negotiated
+PCM parameters during capture and can reopen to adopt a new rate.
+
+Hardware acceptance: capture an HDMI source with InfoFrame rate code
+zero at 44.1 and 48 kHz, compare the reported rate against the source
+and delivered byte cadence, and check 96/192 kHz and live rate changes.
