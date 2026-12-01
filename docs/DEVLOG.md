@@ -2,9 +2,8 @@
 
 Goal: make the kernel driver behave as close to the official ExtremeCap U3
 (CV710) driver as possible, verified against the reverse-engineered vendor
-code (Windows `libC877Driver.dylib`/`AVMU3.sys` trace, `libC877Driver.dylib`
-i386 macOS i386 build) and the userspace port (`../cv710userspace/`), not
-against guesses.
+behavior in the Windows x64 driver, the macOS i386 driver library, recorded
+EP1 traffic and the community port (`../cv710userspace/`).
 
 Workflow: every entry below is grounded in code in this repo or the userspace
 repo.  The agent builds; **the user installs and tests** (sudo is not
@@ -30,13 +29,9 @@ Working and user-confirmed:
 Built, awaiting user install/test:
 - ADV7604 status poll (TODO-2): 1 Hz while streaming, publishes `dev->sig`
   (TMDS lock / interlace / measured geometry / colorspace / RGB)
-- Standby overlays (TODO-3, **restored 2026-10-16**): the four vendor
-  `aver_custom_*.bmp` bitmaps (no-signal / out-of-range / HDCP /
-  content-protection) are composited at the negotiated geometry and delivered
-  through the normal frame path when the input is absent, unsupported or
-  encrypted - and when a consumer negotiates a non-native geometry the FPGA
-  cannot scale to (the vendor's "Signal Out of Range" case).  Stored
-  run-length encoded by `tools/gen_bmp.py` (~7x smaller than the old header).
+- Standby overlays (TODO-3): the driver draws original no-signal and
+  out-of-range messages from `tools/gen_bmp.py` at the queued geometry.
+  Earlier artwork experiments in the historical entries are superseded.
 - Full-range quantization auto-detection (prevents crushed blacks in OBS when
   HDMI 0x53 reports full range)
 - CVX8897 720p60 dedicated RGB half-rate table auto-selection via ADV7604 colorspace
@@ -48,24 +43,22 @@ Built, awaiting user install/test:
 
 ## Parity matrix
 
-| Capability | Official driver | avmcv710 kernel | Status |
-| --- | --- | --- | --- |
-| Video capture @ source rate | yes | yes | ✅ |
-| Geometry resets passthrough | yes (Scaler off by default) | yes (never scales) | ✅ |
-| Short/partial frame (re-lock) | kept, black-padded `0x80108010` | kept, black-padded (`AVM_PAD_WORD`) | ✅ (test pending) |
-| Res/fps change without restart | yes | yes (V4L2_EVENT_SOURCE_CHANGE) | ✅ |
-| "Video Input Frame Rate" 60/50/30/25 | CVX8897 | CVX8897, opt-in; menu = {native, native/2} only | ✅ |
-| Audio S16LE stereo | yes (PCM) | ALSA capture PCM enabled by default. Supports standalone capture and pins all seven HDMI rates from 32 to 192 kHz from the Audio InfoFrame. | 32/44.1/48 kHz hardware verified, higher rates pending |
-| No-signal overlay | yes (BMP splice) | 640x480 BMP (macOS rendition) composited at live geometry, RLE-stored (2026-10-16) | ✅ (test pending) |
-| Out-of-range overlay | yes | receiver-driven **and** non-native S_FMT request (`avm_req_mismatch`), 2026-10-16 | ✅ (test pending) |
-| Content-protection overlay | yes | compiled in (`aver_custom_content_protection.bmp`); trigger not wired (HDCP doc only) | 🟡 doc |
-| Receiver status (lock/RGB/rate) | ~10 Hz poll | 1 Hz poll while streaming → `dev->sig` | ✅ (test pending) |
-| Warm restart without replug | yes | watchdog diagnosis; opt-in `auto_reset=1` | 🟡 TODO-4 |
-| Clean unload (rmmod without replug) | n/a | unbind drops the ALSA pin in disconnect; rmmod succeeds | ✅ (fixed 2026-10-12) |
-| EDID upload / HPD handshake on start | yes (every open) | yes: 871-cmd trace, 256 B on bridge id 0x36, byte-identical to the vendor binaries' EDID | ✅ |
-| Bootstrap sequence reverse-engineered | yes | 100% of opcodes mapped (Atmel AT88SC CryptoMemory auth, PCA9539, CVX8897 bus 1, ADV7604, EDID, Lattice ECP3); see `docs/BOOTSTRAP.md` & `docs/BOOTSTRAP_I2C.md` | ✅ |
-| Standalone ALSA audio capture | yes | Hardware streaming refcounted across video and audio (`avm_pipeline_start`/`stop`); arecord captures without video running | ✅ (hardware verified) |
-| EP1 wedge recovery | drain + stall service | drain + toggle reset + retry + bounce bufs | ✅ |
+Current source links refer to the kernel tree. A match applies only to the
+specific behavior backed by the evidence in its row.
+
+| Behavior | Kernel source | Reference evidence | Verdict | Action |
+| --- | --- | --- | --- | --- |
+| HDMI resolution and scan mode | [Mode detection](../avmcv710-parser.c#L71), [four eligible frames or fields](../avmcv710-parser.c#L602), [source-change event](../avmcv710-video.c#L379) | Windows RECentral compares geometry, scan and cadence and rebuilds the graph. macOS publishes receiver geometry and scan, arms a lock timer and can restart the internal stream. See the dated audit below. | Vendor frame or field confirmation count **unproven**. Host renegotiation differs across platforms. | Preserve width, height and scan-mode lock and the source-change event. |
+| VID_STD | [Bootstrap writes](../avmcv710-bootstrap.h#L1149), [receiver poll](../avmcv710-status.c#L158) | Bootstrap writes IO 0x00=0x08 and IO 0x01=0x06. Both vendor drivers have a receiver reconfiguration path after mode detection. macOS writes IO 0x00 VID_STD and IO 0x01 primary mode through a table-driven branch. | Exact CV710 HDMI write sequence and selection for each live mode **unproven**. | Keep the captured startup state and streaming reads. |
+| Frame cadence and S_PARM | [Parser cadence](../avmcv710-parser.c#L324), [interval enumeration and G/S_PARM](../avmcv710-video.c#L258) | Windows `avmu3_x64.sys` logs `CRXADV7604::CheckTheFrameRate AccRate` and `Blines`. `recentral.exe` compares source and graph rates. `profile.xml` sets `Fps="30"` in recording presets. macOS exposes `AVSC877Device AVER_CAPTURE_RESOLUTION` and a discrete resolution table. | Justified divergence. V4L2 reports delivered integer cadence and requests conversion asynchronously. The recording preset alone cannot establish pin or source cadence. | Keep native and eligible half-rate intervals and truthful G/S_PARM results. |
+| No-signal and out-of-range triggers | [Standby selection](../avmcv710-status.c#L292), [worker cadence](../avmcv710-status.c#L370) | Windows RECentral uses separate reported status values to show the two cards and polls from 1 s timers. macOS has signal status, stream-start and receiver-lock timers. | Exact driver trigger timing and precedence **unproven**. | Keep no-signal on unlock, out-of-range for an incompatible queue, and the 250 ms liveness threshold for locked matching geometry. |
+| Scaler | [Geometry gate](../avmcv710-parser.c#L382) | Windows INF installs user-controlled scaling with the user flag off. Windows has enable/bypass branches. macOS defaults to CVX8897 bypass and exposes both selectable conversion and a separate FPGA scaler control. | Match on default native raster. FPGA geometry scaling in normal RECentral use **unproven**. | Keep native raster delivery and existing opt-in rate conversion. |
+| C0/C1 and 0x58 audio framing | [Stream parser](../avmcv710-parser.c#L657), [frame reconciliation](../avmcv710-parser.c#L517) | macOS `ParseAVerData::determineNextState` (0x6b2c) dispatches on C0/C1/0x58. `updateVideoStartInfo` checks C0 checksum and type. `updateVideoEndInfo` (0x6a30) checks checksum and sequence. `updateAudioInfo` (0x6aa2) shows a four-byte big-endian length. Windows has no shipped PDB and its exact trailer predicate remains unproven. | Match on packet classes and C0/C1 validation after the fix below. Justified divergence for bounded, aligned audio lengths and per-mode frame windows. | Accept the macOS C1 predicate. Retain packet and size guards and studio-black padding within the allowed frame window. |
+| Bootstrap, EP1/I2C order and retries | [Replay and I2C](../avmcv710-hw.c#L135), [probe retry loop](../avmcv710-usb.c#L377), [stream start](../avmcv710-video.c#L555) | macOS `Fx3Firmware::sendCommand` (0xfc12) and `resetStreamDMA` (0x1044a). `tools/check_bootstrap.py` confirms the recorded write order and final state, with the same EDID at Windows SYS offset 0xd9fb0 and macOS library offset 0x4669c. | Match on captured write order and EDID. Three Linux probe attempts, endpoint drains and live I2C error policy are not established as vendor behavior. | Keep serialized EP1 and current recovery. |
+| CVX8897 tables | [Table dispatch](../avmcv710-cvx8897.c#L148), [upload and reset](../avmcv710-cvx8897.c#L98) | Both binaries name the same 14 native/half-rate families. macOS `Device::setupScaler` selects CVX8897 modes from scan, raster and cadence. | Match on named families. Register equality and app selection for every mode **unproven**. Linux maps 1366x768 to the 1360x768 table. | Keep the existing tables and cancellation/runtime-disable recovery. |
+| Audio sample rate | [InfoFrame and clock recovery](../avmcv710-status.c#L72), [ALSA source constraint](../avmcv710-audio.c#L176) | macOS estimates rate from HDMI clock recovery on audio-change processing, pin init and rate queries. Windows RECentral rebuilds its graph after a successful nonzero source-rate query differs from graph rate. | Match on detecting nominal HDMI rates from clock recovery. Exact Windows selector and macOS open-pin renegotiation **unproven**. Linux gives explicit InfoFrame rates priority. | Use clock recovery when there is no explicit rate. Only negotiate a new PCM rate at client open/configuration. |
+| Watchdog and soft reload | [Probe retries](../avmcv710-usb.c#L377), [watchdog](../avmcv710-usb.c#L474) | macOS resets pipes during interface selection and init and defines separate EP1 and FX3 DMA reset commands. Windows has kernel timers but no matching INF recovery setting. | Silent-pipe watchdog, probe -110 and warm rebind recovery **unproven**. | Keep the Linux watchdog and optional queued USB reset. Hardware check remains open. |
+| Module defaults | [CVX8897](../avmcv710-cvx8897.c#L198), [ALSA](../avmcv710-audio.c#L53), [auto-reset](../avmcv710-usb.c#L461) | Windows INF configures `ENABLE_AUDIO_CAP=0`, `AUDIO_ENDIAN=0`, queue depths and scaler keys. Meaning of `ENABLE_AUDIO_CAP` for standard HDMI audio pin availability is unproven. Windows `Fps="30"` is a RECentral recording preset. The macOS `CVX8897` identifier establishes presence only. | Justified divergence for OS-specific controls and defaults. | Keep `cvx8897=1` (temporary default pending hardware validation; runtime 0 restores native), `avm_audio=1`, `avm_audio_index=-1`, `avm_audio_id=AVMCV710`, `auto_reset=0`. |
 
 ---
 
@@ -1195,3 +1188,284 @@ long capture. Drift with those conditions healthy isolates the consumer side
 Hardware checks pending. Unbind or unplug with a PCM open, then close it.
 With an 88.2, 96, 176.4 or 192 kHz source, check that the receiver reports its
 rate, that a new PCM open adopts it and that a missing InfoFrame preserves it.
+
+### 2026-11-30 — HDMI source change audit and RECentral graph rebuild
+
+- RECentral 1.3.0.116's `Data1.cab` contains `recentral.exe`. Its
+  `CAVSMainWnd::OnTimer` strings include `Check Resolution/Frame rate/Scan
+  mode/ Signal status` and `Rebuild graph for resolution changed`, with
+  source and graph dimensions and old and new scan mode and frame rate.
+  This identifies application-driven polling and graph rebuilding. The
+  strings leave the exact pin/buffer sequence and any additional driver
+  event mechanism undetermined. `profile.xml` contains recording and
+  streaming presets, including `1920x1080` at 30 fps.
+- CV710 3.0.64.118's `avmu3_x64.sys` logs resolution search and hardware
+  reads, SD/HD/PC input resolutions and distinct progressive/interlaced
+  rates, and references `aver_custom_no_signal.bmp` and
+  `aver_custom_out_of_range.bmp`. The installer ships both 640×480 assets.
+  `avmu3c877_x64.inf` sets `ENABLE_SCALER=1`, `SCALER_OP_MODE=2`
+  (user control) and `UserEnableScaler=0`. These payloads did not establish
+  a live Windows VID_STD write policy.
+- The community port's `UsbStream.cpp` explicitly leaves ADV7604 VID_STD
+  at HDMI auto-detect 0x06. `lgxdevice.cpp` confirms new modes over four
+  frames/fields and cross-checks the receiver width. `SdlVideoOutput.cpp`
+  updates the texture when the raster changes and `V4LFrameOutput.cpp`
+  renegotiates its loopback format or drops mismatching frames.
+- The kernel now locks on width, height and scan mode, resets field
+  parity and its cadence window, and publishes source geometry and scan
+  under the receiver snapshot lock before queuing a source-change event.
+  TRY_FMT exposes the new raster and field layout while G_FMT keeps the
+  allocated queue description. Frame interval enumeration uses the
+  parser-confirmed scan mode. S_PARM returns the measured delivered rate
+  when available. A geometry or scan change invalidates the old measured
+  rate until a new estimate is available. A scan-only change keeps the
+  same stride and frame size and marks subsequent frames with their field
+  type. An incompatible queue continues receiving the out-of-range card
+  until a client replaces its buffers. The four-sample confirmation and
+  stale receiver-width guard still apply, so some switches wait for the
+  next receiver poll.
+- OBS Studio 32.2.2's Linux V4L2 source (`plugins/linux-v4l2/v4l2-input.c`)
+  selects frame-read readiness without subscribing to or dequeuing source
+  events. Automatic renegotiation in that version requires application
+  support. A client that subscribes can stop, release, renegotiate and
+  restart on the same file descriptor.
+
+Acceptance on hardware: switch 1080p↔720p and progressive↔interlaced with
+a V4L2 event subscriber. Check TRY_FMT, frame interval enumeration and
+buffer field metadata, and verify recovery after releasing/replacing
+buffers without closing the device. Check that the older queue shows the
+out-of-range card through a geometry change and resumes without shear.
+
+### 2026-11-30 — CVX8897 abort and runtime disable
+
+A cancelled register upload reports its errno and retains the need to
+restore the hardware. A partial reset or upload also invalidates the
+complete half-rate cache. Native restoration remains eligible when
+`cvx8897=0`; the receiver poll schedules it during active capture even
+if the parser stops measuring cadence. Pipeline teardown wakes the
+converter out of its one-second reset waits before draining it and
+parking the FPGA. The wait for any in-flight EP1 transaction remains
+serialized with pipeline teardown.
+
+Hardware acceptance: request 30 fps from a 60p source, disable the
+parameter during capture and verify restoration. Stop during a reset
+delay and during a table upload, then restart and check that the
+converter can restore or reprogram without waiting out the reset delays
+during STREAMOFF.
+
+### 2026-11-30 — ALSA ring copy latency and start ordering
+
+The non-atomic PCM callbacks, parser and silence work use a mutex for
+the ring state and copies. A fresh START clears the ring and sets the
+cursor before enabling pushes or submitting transfers. Failed startup
+clears the running state. The existing hw_free drain still precedes DMA
+buffer release.
+
+Hardware acceptance: start standalone ALSA and combined video/audio
+capture, stop and immediately restart, and exercise pause/resume and
+unplug with the PCM open.
+
+### 2026-11-30 — USB transfer allocation
+
+On USB hosts that support the required scatter/gather list, each bulk
+URB maps ordinary pages under one contiguous parser view. The final
+three words of headroom remain CPU-only. The parser synchronizes the
+virtual mapping around access on architectures with aliasing caches.
+The fallback for host
+controllers with limited scatter/gather uses USB coherent DMA memory.
+Both paths share probe-failure and final teardown cleanup. Each bulk
+request still covers the original FX3 DMA chunk size.
+
+Hardware acceptance: check sustained capture, repeated STREAMOFF/ON and
+unplug while streaming on a USB 3 host.
+
+### 2026-11-30 — watchdog teardown and status snapshots
+
+Final video-device release defensively cancels the watchdog. The
+status worker explicitly snapshots the overlay state and tick counter
+and discards an unused receiver-lock local.
+
+### 2026-12-01 — C1 trailer validation
+
+In `libC877Driver.dylib` from `RECentralMAC.dmg`,
+`ParseAVerData::updateVideoEndInfo` (`0x6a30`) adds trailer bytes 0–3 and
+`0xC1` modulo 256, compares the sum with byte 4 and compares byte 0 with
+the stored frame sequence. Byte 1 participates only in the checksum.
+
+The kernel now accepts any byte 1 value that passes the checksum and
+sequence checks. The split-transfer hold, clock-recovery drop and
+frame-size validation and reconciliation still apply. Hardware verification
+is pending.
+
+### 2026-12-01 — HDMI audio clock recovery
+
+The macOS CV710 driver reads the receiver's HDMI audio clock in its
+audio-change handler and when it initializes the audio pin. Linux now
+uses a read-only clock estimate when HDMI video and audio are locked
+and the Audio InfoFrame supplies no usable explicit rate. The driver
+checks packet presence and clock stability, then selects the nearest
+supported nominal rate within the vendor estimator's 5 kHz window.
+An explicit InfoFrame rate still takes priority. Failed reads and
+unstable measurements keep the last rate for telemetry and clear its
+validity for new PCM negotiation. Applications keep their negotiated
+PCM parameters during capture and can reopen to adopt a new rate.
+
+Hardware acceptance: capture an HDMI source with InfoFrame rate code
+zero at 44.1 and 48 kHz, compare the reported rate against the source
+and delivered byte cadence, and check 96/192 kHz and live rate changes.
+
+### 2026-12-01 — CV710 vendor behavior audit
+
+Compared the static payloads from `RECentralMAC.dmg`,
+`RECentral_1.3.0.116.17061201.zip` (including `Data1.cab`) and
+`CV710_Win10Logo_Drv_x64_V3.0.64.118_Install.zip` (including its NSIS
+installer). All extraction used 7z in scratch. Searched ASCII and
+UTF-16LE strings with file offsets, then followed call sites in
+`libC877Driver.dylib`, `avmu3_x64.sys` and `recentral.exe`.
+Also checked the macOS RECentral executable and resource listing,
+`C877Graph.dll`, the Windows INF and `profile.xml`. Code addresses
+below are image virtual addresses. String offsets are identified as
+file offsets.
+
+- **Standby trigger timing and precedence — unproven.** Windows
+  `aver_custom_no_signal.bmp` and `aver_custom_out_of_range.bmp` have
+  driver loading references at 0x14001f974 and 0x14001f98f. RECentral
+  references `Show No Signal` and `Show Out Of Range` from separate
+  branches at 0x423a46 and 0x423acb. Both call the same status query,
+  then compare the returned status with 0 and 1 respectively. That
+  establishes an app-side mapping from reported status. The
+  `/Configuration/General/StandbyOSD` key is in the executable and
+  absent from the extracted profile. The graph check at 0x405752 is
+  reached by timer IDs 0x100, 0x105, 0x10c and 0x110. The SetTimer
+  paths around 0x408e5a–0x408f51 use 1000 ms. The separate `TimeOut
+  Remove loading` branch at 0x40555f concerns the loading display.
+  macOS search hits were `Input SignalLocked FALSE`, `DeviceReset
+  Signal not stable`, `AVER_CAPTURE_CHECK_SIGNAL_STATUS`,
+  `WorkTimerCallback` and `LockTimerCallback`. Starting a stream
+  sets a 500 ms work timer at 0x3ff7 and mode detection sets a 1000 ms
+  lock timer at 0x2f7d9. Both callbacks just set status bytes. No
+  resource or branch examined establishes a common 250 ms liveness
+  cutoff or orders a simultaneous unlock and out-of-range condition.
+- **Soft reload, silent pipe and probe -110 — unproven.** Followed
+  macOS `Fx3Firmware::selectInterface` (0xfa3a) and `initDevice`
+  (0xfabe) through the four direct calls to `CUsbInterface::UsbResetPipe`
+  (0x45d26) and its dispatch to `AVSMacUSB::resetPipe` (0x119a2).
+  The resets are tied to selecting or initializing an interface.
+  `resetEp1InPipe` (0x100b8) and `resetStreamDMA` (0x1044a) are
+  distinct firmware operations. Neither had a direct caller in the
+  Mach-O text search. Checked `Device::StartStream`, `StopStream`
+  and the work/lock timers for a silence-triggered reset. Windows
+  imports `KeSetTimerEx`, `KeSetTimer` and USBD configuration
+  functions. The paired executive timers at 0x140020dad and
+  0x140020dea start after 500 ms and repeat every 50 ms, with no
+  direct reset callback in those calls. Searched `watchdog`,
+  `silent`, `abort pipe`, `reset pipe`, `timeout`, `EP1` and
+  `stall` across the driver strings and INF. This did not establish
+  a full-device reset on silence or recovery without a replug.
+- **Audio rate adoption — source estimation established, full
+  adoption policy unproven.** macOS `ProcessHdmiAudioChanged`
+  (0xa77c) separately processes channel status and invokes the ACR
+  estimator at 0xa822. The rate getter paths call it at 0x7ed3 and
+  0x7f3b, and `AudioPin::initPin` calls it at 0x2599b. The estimator
+  at 0x24f98 reads ACR through 0xbf4c and TMDS frequency through
+  0xb2c0. The ACR routine checks IO 0x65 bit 1, reads the packed
+  20-bit CTS and N from HDMI 0x5b–0x5f, and checks repeated CTS
+  readings against HDMI 0x10 bits 5:0. The TMDS routine compares
+  repeated HDMI 0x06 samples and uses HDMI 0x3b bits 5:4 for the
+  fractional term. Linux uses the same measurements as a fallback
+  under its existing streaming-only, serialized EP1 poll. No
+  renegotiation of a running ALSA stream was added. Windows SYS
+  `NewAUDInfoFrameF` appears at file offsets 0xac3a0/0xac3c0.
+  Code at 0x14004ee85 compares a current rate code with the mixer
+  and dispatches an update for a differing recognized code.
+  RECentral checks the query result and nonzero rate before its
+  `Rebuild graph for Audio sample rate changed` branch at 0x405932.
+  `C877Graph.dll` names `GetCurrentAudioSampleRate` and
+  `[Capture][SetFormat][DEBUG]: Set Sample rate`. No Windows
+  InfoFrame-versus-clock priority or macOS active-pin reopen
+  sequence was established. The Windows graph rebuild differs
+  from the Linux requirement for an ALSA client to reopen.
+- **Live VID_STD and HDMI auto-detect — reconfiguration path
+  established, exact policy unproven.** Followed macOS
+  `DelayConfigureRx` (0xa4d8) → `ADIAPI_TvRunMasterVideoConfig`
+  (0x29e04) → `ConfigureRx` (0x2fdbc) →
+  `HAL_MwRxSetInpVidCfg` (0x251e4). The detected-mode branch
+  tests a receiver flag initialized at 0x2943b. The table-driven
+  path in `HAL_RxSetInpVidCfg` (0x40924) writes the six-bit
+  IO 0x00 VID_STD and fields of IO 0x01, including primary mode.
+  Windows `The Rx has been reconfigured for the detected
+  Resolution` at file offset 0xa75b0 has a reference at
+  0x140048c8d after a successful configuration call at 0x140048c33.
+  The INF comments out `DecoderVideoStandard` and the profile has
+  no per-mode register policy. The vendor paths can reconfigure
+  the receiver after detection. Linux leaves IO 0x00/0x01 at the
+  captured startup values during streaming. Per-HDMI-mode writes
+  and their coordination with FPGA restart need a capture trace
+  before changing these transactions.
+- **Resolution and scan confirmation count — unproven.** Windows
+  `CRXADV7604::GetInputResolution`, `CheckTheFrameRate` and
+  `ProcessResSearchDelay` identify receiver measurement and retry
+  paths. RECentral compares width, height, scan and cadence
+  at 0x4058f0–0x40591a and enters the graph rebuild at 0x40596d.
+  No four-frame check appears in this graph comparison. macOS
+  `GetInputResolution` (0x2f67a) follows the hardware measurement
+  and resolution lookup, calls `updateVideoInputFormat` at 0x2f778
+  and can invoke `StartStream` at 0x2f80e. `IsStatbleFromSourceStream`
+  (0x765c) returns zero and `dataStableTimer` (0x59c2) checks
+  the timer flags. None of these checks proves a fixed receiver
+  frame/field count. The Windows app rebuilds on scan-only changes
+  as well as raster changes. Linux publishes a source-change
+  event and allows the client to keep a compatible buffer layout.
+- **Scaler — default bypass established, normal FPGA scaling
+  unproven.** The INF sets `ENABLE_SCALER=1`, `SCALER_OP_MODE=2`
+  and `UserEnableScaler=0`. The Windows driver reads the user
+  key (cross-reference 0x140023ef7) and has branches logging
+  `BYPASS Scaler` and `Enable Scaler` (e.g. 0x1400497bd and
+  0x140049a57). RECentral and `C877Graph.dll` query
+  `IsCurrentScalerEnable`. macOS `Device` initializes the scaler
+  mode field to 0, `getUserEnableScalerFromRegistry` (0x573c)
+  returns a zero flag, and `setupScaler` sends the bypass selector
+  at 0x4491 by default. Property 0x2001 can write the mode field
+  (0x810a/0x832c) and the configured paths choose CVX8897 mode
+  families. `CLFE3::setEnableFPGAScaler` (0xe832) is a separate
+  feature. The static branches show optional conversion and do
+  not establish that ordinary CV710 capture scales to a different
+  raster. `profile.xml` records `Resolution="1920x1080"`,
+  `Fps="30"` and `AudioSource Input="Capture Device"` as presets.
+- **Other parity checks.** The macOS CVX8897 symbols name the same
+  14 mode families as the Windows SYS, including 720p60 RGB,
+  1080p50-to-25 and 1080p60 passthrough (0x120c4–0x22af0).
+  This establishes family-level parity with the existing converter,
+  with no register-by-register or 1366x768 mapping claim. Windows
+  INF `VIDEO_IN_QUEUE=0x30`, `AUDIO_IN_QUEUE=0x19`,
+  `ENABLE_AUDIO_CAP=0`, `AUDIO_ENDIAN=0` and
+  `GPIO_RESET_FPGA=0` are installation settings. The INF still
+  registers the audio output pin and Windows RECentral queries
+  its capture graph rate, so the zero audio-cap flag alone does
+  not establish standard HDMI capture being disabled. Captured
+  bootstrap and stream commands, framing size guards, V4L2
+  buffer lifecycle, controller allocation and reset ordering
+  remain governed by their existing evidence and Linux API rules.
+
+Hardware acceptance still open: measure unplug/replug and unsupported
+timing transitions, switch 1080p↔720p and progressive↔interlaced during
+capture, and compare EP1/EP 0x83 activity after a warm module rebind
+with the cold-start trace. Check the audio cases in the previous entry
+and compare raster/cadence for default bypass and opt-in conversion.
+
+### 2026-12-01 — CVX8897 enabled by default (temporary)
+
+At the user's request the `cvx8897` module parameter now defaults to 1 while
+the converter is being validated on hardware. A client that requests roughly
+half the source rate through `VIDIOC_S_PARM` programs the converter; other
+requests leave it in native passthrough. `VIDIOC_ENUM_FRAMEINTERVALS` now
+offers the native rate plus the eligible half rate when a converter table
+exists (for example 60/30 or 50/25 progressive). This does NOT add arbitrary
+frame rates: the menu is still {native, native/2}, and interlaced or 24p
+sources with no table still offer only the native rate. Setting the parameter
+to 0 at load or runtime remains a full opt-out and restores native mode.
+
+Hardware acceptance: verify 60p→30p and 50p→25p, confirm that writing 0 during
+capture restores the native rate, and check that interlaced and 24p sources
+still enumerate only their native rate. If any of those fail, revert the
+default to 0 rather than widening the fps menu.

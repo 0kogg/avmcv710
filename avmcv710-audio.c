@@ -12,10 +12,10 @@
  *       audioBytes = ((raw >> 16) & 0xFF) << 8 | ((raw >> 24) & 0xFF)
  *     valid range 512..8192 bytes, 4-byte aligned (payload is word-sized)
  *   - the payload is packed S16LE stereo at the HDMI audio clock.  The
- *     source's real rate comes from the Audio InfoFrame (read by the status
- *     poll and published in avmcv710_signal.audio_rate); the sink advertises
- *     the seven HDMI rates from 32 to 192 kHz. avmcv710_audio_pcm_open() pins
- *     the source rate because the FPGA does not resample
+ *     status poll publishes the source rate from the Audio InfoFrame or
+ *     HDMI clock recovery. The sink advertises seven HDMI rates from 32 to
+ *     192 kHz. avmcv710_audio_pcm_open() pins a known source rate because
+ *     the FPGA does not resample
  *   - payload is followed by 0xAA5555AA padding until the next marker
  *
  * Sink model (snd-usb-audio style): the parser worker copies payload bytes
@@ -68,7 +68,7 @@ MODULE_PARM_DESC(avm_audio_id, "ALSA card id for the capture PCM");
 struct avmcv710_audio {
 	/* Serializes hardware start/stop against fini. */
 	struct mutex dev_lock;
-	spinlock_t lock;		/* protects PCM state, dev and dying */
+	struct mutex lock;		/* protects PCM state, dev and dying */
 	struct avmcv710_device *dev;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
@@ -100,12 +100,11 @@ static void avmcv710_audio_period_work(struct work_struct *work)
 	struct avmcv710_audio *a = container_of(work, struct avmcv710_audio,
 					      period_work);
 	struct snd_pcm_substream *subs = NULL;
-	unsigned long flags;
 
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	if (a->running)
 		subs = a->substream;
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 
 	if (subs)
 		snd_pcm_period_elapsed(subs);
@@ -130,13 +129,12 @@ static void avmcv710_audio_stop_work(struct work_struct *work)
 
 static void avmcv710_audio_stop(struct avmcv710_audio *a)
 {
-	unsigned long flags;
 
-	spin_lock_irqsave(&a->lock, flags);
-	a->running = false;
+	mutex_lock(&a->lock);
+	WRITE_ONCE(a->running, false);
 	if (!a->dying)
 		queue_work(system_dfl_wq, &a->stop_work);
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -191,20 +189,19 @@ static int avmcv710_audio_pcm_open(struct snd_pcm_substream *subs)
 {
 	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	u32 src_rate;
-	unsigned long flags;
 
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	if (a->dying) {
-		spin_unlock_irqrestore(&a->lock, flags);
+		mutex_unlock(&a->lock);
 		return -ENODEV;
 	}
 	if (a->substream) {	/* one capture client at a time */
-		spin_unlock_irqrestore(&a->lock, flags);
+		mutex_unlock(&a->lock);
 		return -EBUSY;
 	}
 	a->substream = subs;
 	src_rate = avmcv710_audio_source_rate(a->dev);
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 
 	subs->runtime->hw = avmcv710_audio_hw;
 	/*
@@ -234,12 +231,11 @@ static int avmcv710_audio_pcm_open(struct snd_pcm_substream *subs)
 static int avmcv710_audio_pcm_close(struct snd_pcm_substream *subs)
 {
 	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
-	unsigned long flags;
 
 	avmcv710_audio_stop(a);
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	a->substream = NULL;
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 	return 0;
 }
 
@@ -262,15 +258,14 @@ static int avmcv710_audio_pcm_hw_params(struct snd_pcm_substream *subs,
 static int avmcv710_audio_pcm_prepare(struct snd_pcm_substream *subs)
 {
 	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
-	unsigned long flags;
 
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	if (a->dying) {
-		spin_unlock_irqrestore(&a->lock, flags);
+		mutex_unlock(&a->lock);
 		return -ENODEV;
 	}
 	a->base = 0;
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 	return 0;
 }
 
@@ -278,7 +273,6 @@ static int avmcv710_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 {
 	struct avmcv710_audio *a = snd_pcm_substream_chip(subs);
 	struct avmcv710_device *dev;
-	unsigned long flags;
 	int ret;
 
 	switch (cmd) {
@@ -302,12 +296,10 @@ static int avmcv710_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 	}
 	dev = a->dev;
 	mutex_lock(&dev->stream_lock);
-	ret = avmcv710_pipeline_start(dev, false);
-	mutex_unlock(&dev->stream_lock);
-	if (ret)
-		goto out;
-
-	spin_lock_irqsave(&a->lock, flags);
+	/* Initialize the ring before either a running video pipeline or a
+	 * newly submitted USB transfer can push the first audio samples.
+	 */
+	mutex_lock(&a->lock);
 	if (cmd == SNDRV_PCM_TRIGGER_START) {
 		a->base = 0;
 		a->probe_j = 0;
@@ -317,10 +309,18 @@ static int avmcv710_audio_pcm_trigger(struct snd_pcm_substream *subs, int cmd)
 			       subs->runtime->dma_bytes);
 	}
 	a->sample_time_ns = ktime_get_ns();
-	a->running = true;
-	queue_delayed_work(system_highpri_wq, &a->silence_work,
-			   msecs_to_jiffies(AVMCV710_AUDIO_SILENCE_MS));
-	spin_unlock_irqrestore(&a->lock, flags);
+	WRITE_ONCE(a->running, true);
+	mutex_unlock(&a->lock);
+
+	ret = avmcv710_pipeline_start(dev, false);
+	mutex_lock(&a->lock);
+	if (ret)
+		WRITE_ONCE(a->running, false);
+	else
+		queue_delayed_work(system_highpri_wq, &a->silence_work,
+				   msecs_to_jiffies(AVMCV710_AUDIO_SILENCE_MS));
+	mutex_unlock(&a->lock);
+	mutex_unlock(&dev->stream_lock);
 out:
 	mutex_unlock(&a->dev_lock);
 	return ret;
@@ -339,7 +339,9 @@ static snd_pcm_uframes_t avmcv710_audio_pcm_pointer(struct snd_pcm_substream *su
 	bsize = frames_to_bytes(rt, rt->buffer_size);
 	if (!bsize)
 		return 0;
-	pos = (u32)(READ_ONCE(a->base) % bsize);
+	mutex_lock(&a->lock);
+	pos = a->base % bsize;
+	mutex_unlock(&a->lock);
 	frames = bytes_to_frames(rt, pos);
 	if (frames >= rt->buffer_size)
 		frames = 0;
@@ -467,11 +469,10 @@ static void avmcv710_audio_silence_work(struct work_struct *work)
 	struct avmcv710_audio *a = container_of(to_delayed_work(work),
 					      struct avmcv710_audio, silence_work);
 	struct snd_pcm_runtime *rt;
-	unsigned long flags;
 	u64 elapsed;
 	u32 frames;
 
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	if (!a->running)
 		goto out;
 
@@ -489,7 +490,7 @@ static void avmcv710_audio_silence_work(struct work_struct *work)
 	queue_delayed_work(system_highpri_wq, &a->silence_work,
 			   msecs_to_jiffies(AVMCV710_AUDIO_SILENCE_MS));
 out:
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 }
 
 void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes)
@@ -497,7 +498,6 @@ void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes)
 	/* Pairs with the release in avmcv710_audio_init(). */
 	struct avmcv710_audio *a = smp_load_acquire(&dev->audio);
 	struct snd_pcm_runtime *rt;
-	unsigned long flags;
 	bool warn_drift = false;
 	u32 src_rate, app_rate = 0;
 
@@ -506,10 +506,10 @@ void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes)
 
 	src_rate = avmcv710_audio_source_rate(dev);
 
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	if (!a->running || avmcv710_audio_muted(dev)) {
 		a->missed += bytes;
-		spin_unlock_irqrestore(&a->lock, flags);
+		mutex_unlock(&a->lock);
 		return;
 	}
 	rt = a->substream->runtime;
@@ -556,7 +556,7 @@ void avmcv710_audio_push(struct avmcv710_device *dev, const u8 *src, u32 bytes)
 		app_rate = rt->rate;
 	}
 
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 
 	if (warn_drift)
 		dev_warn_ratelimited(&dev->udev->dev,
@@ -585,7 +585,7 @@ int avmcv710_audio_init(struct avmcv710_device *dev)
 	if (!a)
 		return -ENOMEM;
 	mutex_init(&a->dev_lock);
-	spin_lock_init(&a->lock);
+	mutex_init(&a->lock);
 	INIT_WORK(&a->period_work, avmcv710_audio_period_work);
 	INIT_DELAYED_WORK(&a->silence_work, avmcv710_audio_silence_work);
 	INIT_WORK(&a->stop_work, avmcv710_audio_stop_work);
@@ -614,7 +614,7 @@ int avmcv710_audio_init(struct avmcv710_device *dev)
 		goto err_card;
 	a->pcm = pcm;
 	pcm->private_data = a;
-	/* USB control operations in the PCM start path may sleep. */
+	/* PCM callbacks and ring copies may sleep. */
 	pcm->nonatomic = 1;
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &avmcv710_audio_ops);
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0,
@@ -641,7 +641,6 @@ err_card:
 void avmcv710_audio_fini(struct avmcv710_device *dev)
 {
 	struct avmcv710_audio *a;
-	unsigned long flags;
 
 	/* The parser has stopped. Exclude VIDIOC_LOG_STATUS from card free. */
 	mutex_lock(&dev->stream_lock);
@@ -653,11 +652,11 @@ void avmcv710_audio_fini(struct avmcv710_device *dev)
 
 	/* Wait out any PCM callback using dev before clearing its pointer. */
 	mutex_lock(&a->dev_lock);
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	WRITE_ONCE(a->dying, true);
-	a->running = false;
+	WRITE_ONCE(a->running, false);
 	a->dev = NULL;
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 	mutex_unlock(&a->dev_lock);
 
 	cancel_work_sync(&a->stop_work);
@@ -673,7 +672,6 @@ void avmcv710_audio_log_status(struct avmcv710_device *dev)
 {
 	/* Pairs with the store-release in avmcv710_audio_init(). */
 	struct avmcv710_audio *a = smp_load_acquire(&dev->audio);
-	unsigned long flags;
 	u64 produced, missed, overruns;
 	u32 measured_bps, app_rate = 0, src_rate;
 	bool running = false;
@@ -685,7 +683,7 @@ void avmcv710_audio_log_status(struct avmcv710_device *dev)
 	}
 
 	src_rate = avmcv710_audio_source_rate(dev);
-	spin_lock_irqsave(&a->lock, flags);
+	mutex_lock(&a->lock);
 	produced = a->produced;
 	missed = a->missed;
 	overruns = a->overruns;
@@ -693,7 +691,7 @@ void avmcv710_audio_log_status(struct avmcv710_device *dev)
 	running = a->running && a->substream && a->substream->runtime;
 	if (running)
 		app_rate = a->substream->runtime->rate;
-	spin_unlock_irqrestore(&a->lock, flags);
+	mutex_unlock(&a->lock);
 
 	dev_info(&dev->udev->dev,
 		 "  Audio: %s app=%u Hz source=%u Hz cadence=%u B/s (%u Hz equiv) produced=%llu missed=%llu overruns=%llu\n",

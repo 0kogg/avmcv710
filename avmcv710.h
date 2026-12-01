@@ -26,9 +26,11 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
+#include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/usb.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
@@ -123,8 +125,8 @@ struct avmcv710_mode {
 struct avmcv710_urb {
 	struct avmcv710_device *dev;	/* owning device */
 	struct urb *urb;
-	u8 *transfer;		/* URB DMA target (AVMCV710_CHUNK_BYTES) */
-	u8 *parse_buf;		/* headroom buffer passed to the parser */
+	u8 *parse_buf;		/* contiguous CPU view with parser headroom */
+	struct sg_table sgt;	/* DMA pages on hosts that support scatter/gather */
 	struct list_head done;	/* chained in dev->drain_list */
 	bool err;		/* completion carried a nonzero status */
 	unsigned int errors;	/* consecutive completion errors */
@@ -165,8 +167,8 @@ struct avmcv710_parser {
 	/* mode hysteresis (needs 4 consecutive matching frames) */
 	u32 pending_w, pending_h, pending_count;
 	u32 active_w, active_h;
+	bool pending_interlaced;
 	bool active_interlaced;	/* locked mode is interlaced */
-	u32 target_words;	/* words expected for active mode */
 	unsigned int mode_serial; /* bumped on each locked switch */
 	u32 frame_sequence;	/* DQBUF sequence counter (V4L2_BUF.sequence) */
 
@@ -263,9 +265,10 @@ struct avmcv710_device {
 	struct avmcv710_parser parser;
 
 	/* ADV7604 telemetry poll (avmcv710-status.c). Armed only while streaming. */
-	spinlock_t sig_lock;		/* protects dev->sig */
+	spinlock_t sig_lock;		/* protects receiver and source snapshots */
 	struct avmcv710_signal sig;
 	u32 source_w, source_h;		/* last parser-locked raster, under sig_lock */
+	bool source_interlaced;
 	struct delayed_work status_work;
 	bool status_inited;		/* work initialized (probe err-path guard) */
 	u32 status_tick;		/* tick counter for the poll/pump cadence */
@@ -290,8 +293,10 @@ struct avmcv710_device {
 	 */
 	struct workqueue_struct *cvx_wq;
 	struct work_struct cvx_work;
+	wait_queue_head_t cvx_wait;	/* wake reset delay on pipeline stop */
 	u32 cvx_req_fps;	/* consumer-requested rate (0 = none) */
-	bool cvx_prog_half;	/* converter currently set to half rate */
+	bool cvx_prog_half;	/* complete half-rate programming */
+	bool cvx_needs_restore;	/* converted path selected or partly programmed */
 	u32 cvx_prog_serial;	/* parser mode_serial when last programmed */
 
 	/* STREAMON watchdog (avmcv710-usb.c): a streaming pipe that stops
@@ -326,12 +331,14 @@ int avmcv710_cvx8897_set_mode(struct avmcv710_device *dev, bool converted);
 int avmcv710_cvx8897_init(struct avmcv710_device *dev);
 void avmcv710_cvx8897_fini(struct avmcv710_device *dev);
 void avmcv710_cvx8897_kick(struct avmcv710_device *dev);
+void avmcv710_cvx8897_stop(struct avmcv710_device *dev);
 void avmcv710_cvx8897_request_fps(struct avmcv710_device *dev, u32 fps);
 bool avmcv710_cvx8897_enabled(void);
 
 /* avmcv710-video.c */
 int avmcv710_video_register(struct avmcv710_device *dev);
-void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h);
+void avmcv710_source_change(struct avmcv710_device *dev,
+			   const struct avmcv710_mode *mode);
 int avmcv710_pipeline_start(struct avmcv710_device *dev, bool is_video);
 void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video);
 
@@ -351,7 +358,7 @@ void avmcv710_usb_release(struct avmcv710_device *dev);
 void avmcv710_parser_reset(struct avmcv710_device *dev);
 void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count);
 void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words,
-			    u32 width, u32 height);
+			    u32 width, u32 height, enum v4l2_field field);
 
 /* avmcv710-audio.c */
 int avmcv710_audio_init(struct avmcv710_device *dev);

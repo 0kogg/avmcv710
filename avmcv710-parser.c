@@ -140,6 +140,7 @@ static const struct avmcv710_mode *avmcv710_detect_mode(struct avmcv710_device *
 
 			/* field word count must be an exact w*fieldH/2 */
 			if (field_h >= 100 && field_h <= 700 &&
+			    (field_h == sig.h || field_h * 2 == sig.h) &&
 			    (u64)sig.w * field_h == (u64)words * 2) {
 				m->w = sig.w;
 				m->h = field_h * 2;
@@ -292,10 +293,10 @@ void avmcv710_parser_reset(struct avmcv710_device *dev)
 	p->last_device_parity = -1;
 	p->device_parity_changes = 0;
 	p->pending_w = p->pending_h = p->pending_count = 0;
-	p->active_w = 0;
-	p->active_h = 0;
-	p->active_interlaced = false;
-	p->target_words = 0;
+	p->pending_interlaced = false;
+	WRITE_ONCE(p->active_w, 0);
+	WRITE_ONCE(p->active_h, 0);
+	WRITE_ONCE(p->active_interlaced, false);
 	/* Keep mode_serial monotonic across STREAMOFF/STREAMON so a new stream's
 	 * first locked mode never aliases dev->cvx_prog_serial from an earlier
 	 * stream.
@@ -308,7 +309,6 @@ void avmcv710_parser_reset(struct avmcv710_device *dev)
 	p->last_real_kt = ktime_get();
 	p->fps_t0 = 0;
 	p->fps_cnt = 0;
-	p->measured_fps = 0;
 	atomic_set(&p->valid_frames, 0);
 	atomic_set(&p->dropped_frames, 0);
 	atomic_set(&p->corrupt_frames, 0);
@@ -349,7 +349,7 @@ static void avmcv710_note_frame(struct avmcv710_parser *p)
 			 * steady source); a real change is always >= 2.
 			 */
 			if (!cur || fps > cur + 1 || fps + 1 < cur)
-				p->measured_fps = fps;
+				WRITE_ONCE(p->measured_fps, fps);
 			p->fps_cnt = 0;
 			p->fps_t0 = 0;
 			/* A fresh rate snapshot may let the CVX8897 converter
@@ -363,7 +363,7 @@ static void avmcv710_note_frame(struct avmcv710_parser *p)
 
 /* Deliver a completed frame into the oldest queued vb2 buffer (if any). */
 void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 words,
-			    u32 width, u32 height)
+			    u32 width, u32 height, enum v4l2_field field)
 {
 	struct avmcv710_parser *p = &dev->parser;
 	struct avmcv710_buffer *buf;
@@ -417,6 +417,7 @@ void avmcv710_deliver_frame(struct avmcv710_device *dev, const u8 *src, u32 word
 	 * them zero makes a consumer that paces/syncs on the buffer timestamp
 	 * (OBS) accumulate latency, so stamp every delivered frame.
 	 */
+	buf->vb.field = field;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
 	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	atomic_inc(&p->valid_frames);
@@ -494,7 +495,8 @@ static void avmcv710_weave_field(struct avmcv710_device *dev, u32 field_words)
 		avmcv710_note_frame(p);
 		WRITE_ONCE(p->consecutive_valid, READ_ONCE(p->consecutive_valid) + 1);
 		avmcv710_deliver_frame(dev, p->weave, frame_words,
-					    p->active_w, p->active_h);
+					    p->active_w, p->active_h,
+			       V4L2_FIELD_INTERLACED);
 	}
 }
 
@@ -547,7 +549,6 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 {
 	struct avmcv710_parser *p = &dev->parser;
 	const struct avmcv710_mode *mode;
-	bool mode_w_changed = true;
 	/* The FPGA's own C0 scan-mode flag (b2 & 0x80) is the authoritative
 	 * interlace source; the status worker's STDI bit is the fallback.
 	 */
@@ -557,6 +558,7 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 	bool sig_valid, tmds_locked;
 
 	if (!frame_words) {
+		p->pending_count = 0;
 		p->fields_woven = 0;
 		atomic_inc(&p->dropped_frames);
 		WRITE_ONCE(p->consecutive_valid, 0);
@@ -569,6 +571,7 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	if (sig_valid && !tmds_locked) {
+		p->pending_count = 0;
 		/* TMDS unlocked: free-run or bus noise, not real video.
 		 * Drop and do not refresh last_real_kt so the standby overlay shows.
 		 */
@@ -580,7 +583,8 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 
 	interlaced = (p->field_flags & 0x80) != 0;
 	mode = avmcv710_detect_mode(dev, frame_words, interlaced);
-	if (!mode) {
+	if (!mode || (u64)mode->w * mode->h / 2 > AVMCV710_MAX_FRAME_WORDS) {
+		p->pending_count = 0;
 		p->fields_woven = 0;
 		atomic_inc(&p->corrupt_frames);
 		atomic_inc(&p->dropped_frames);
@@ -595,37 +599,37 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 	WRITE_ONCE(p->last_real_kt, ktime_get());
 	WRITE_ONCE(p->clock_recovering, false);
 
-	/* Mode switch hysteresis: 4 consecutive same-geometry frames. */
-	if (READ_ONCE(p->active_w) == mode->w &&
-	    READ_ONCE(p->active_h) == mode->h) {
+	/* Require four consecutive frames or fields of the same input mode. */
+	if (p->active_w == mode->w && p->active_h == mode->h &&
+	    p->active_interlaced == mode->interlaced) {
 		p->pending_count = 0;
-		mode_w_changed = false;
 	} else {
-		if (p->pending_w == mode->w && p->pending_h == mode->h)
-			p->pending_count++;
-		else {
+		if (p->pending_w != mode->w || p->pending_h != mode->h ||
+		    p->pending_interlaced != mode->interlaced) {
 			p->pending_w = mode->w;
 			p->pending_h = mode->h;
-			p->pending_count = 1;
-		}
-		if (p->pending_count >= 4) {
-			WRITE_ONCE(p->active_w, mode->w);
-			WRITE_ONCE(p->active_h, mode->h);
-			WRITE_ONCE(p->active_interlaced, mode->interlaced);
-			p->target_words = mode->target;
+			p->pending_interlaced = mode->interlaced;
 			p->pending_count = 0;
-			p->fields_woven = 0;
-			WRITE_ONCE(p->mode_serial, READ_ONCE(p->mode_serial) + 1);
-			avmcv710_source_change(dev, mode->w, mode->h);
-			mode_w_changed = false;
 		}
-	}
 
-	/* If the mode is not locked yet this frame is transitional: drop. */
-	if (mode_w_changed) {
 		p->fields_woven = 0;
-		atomic_inc(&p->dropped_frames);
-		return;
+		if (++p->pending_count < 4) {
+			atomic_inc(&p->dropped_frames);
+			return;
+		}
+
+		p->pending_count = 0;
+		p->parity_reliable = 0;
+		p->weave_toggle = 0;
+		p->last_device_parity = -1;
+		p->device_parity_changes = 0;
+		p->fps_t0 = 0;
+		p->fps_cnt = 0;
+		WRITE_ONCE(p->active_w, mode->w);
+		WRITE_ONCE(p->active_h, mode->h);
+		WRITE_ONCE(p->active_interlaced, mode->interlaced);
+		WRITE_ONCE(p->mode_serial, p->mode_serial + 1);
+		avmcv710_source_change(dev, mode);
 	}
 
 	/* Interlaced word counts are FIELD words (half the frame height). */
@@ -646,7 +650,8 @@ static void avmcv710_handle_frame_end(struct avmcv710_device *dev, u32 frame_wor
 	p->fields_woven = 0;
 	avmcv710_note_frame(p);
 	WRITE_ONCE(p->consecutive_valid, READ_ONCE(p->consecutive_valid) + 1);
-	avmcv710_deliver_frame(dev, p->frame, present, mode->w, mode->h);
+	avmcv710_deliver_frame(dev, p->frame, present, mode->w, mode->h,
+			       V4L2_FIELD_NONE);
 }
 
 void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count)
@@ -802,8 +807,8 @@ void avmcv710_parser_feed(struct avmcv710_device *dev, u32 *d, u32 count)
 			b4 = t2 & 0xFF;
 			expected = (tb0 + tb1 + tb2 + tb3 - 0x3F) & 0xFF;
 
-			trailer_valid = (tb1 == 0x02 && expected == b4 &&
-					 (!p->have_seq || tb0 == p->last_seq));
+			trailer_valid = expected == b4 &&
+					(!p->have_seq || tb0 == p->last_seq);
 
 			/* FPGA HDMI clock/PLL recovering flag (tb2 bit 4): drop. */
 			if (trailer_valid && (tb2 & 0x10)) {

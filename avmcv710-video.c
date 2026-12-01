@@ -66,22 +66,26 @@ static int avmcv710_enum_fmt(struct file *file, void *fh,
 }
 
 /* Last detected raster, retained across STREAMOFF for renegotiation. */
-static void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h)
+static void avmcv710_live_geometry(struct avmcv710_device *dev, u32 *w, u32 *h,
+				  bool *interlaced)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
 	*w = dev->source_w;
 	*h = dev->source_h;
+	if (interlaced)
+		*interlaced = dev->source_interlaced;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 }
 
-static void avmcv710_geom_pixfmt(struct v4l2_pix_format *pix, u32 w, u32 h, u8 cs)
+static void avmcv710_geom_pixfmt(struct v4l2_pix_format *pix, u32 w, u32 h, u8 cs,
+				  bool interlaced)
 {
 	pix->width = w;
 	pix->height = h;
 	pix->pixelformat = V4L2_PIX_FMT_YUYV;
-	pix->field = V4L2_FIELD_NONE;
+	pix->field = interlaced ? V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
 	pix->bytesperline = w * 2;
 	pix->sizeimage = w * h * 2;
 	pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
@@ -114,14 +118,16 @@ static void avmcv710_live_format(struct avmcv710_device *dev,
 	unsigned long flags;
 	u32 w, h;
 	u8 cs;
+	bool interlaced;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
 	w = dev->source_w;
 	h = dev->source_h;
+	interlaced = dev->source_interlaced;
 	cs = dev->sig.valid ? dev->sig.colorspace : 0xff;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	avmcv710_geom_pixfmt(pix, w, h, cs);
+	avmcv710_geom_pixfmt(pix, w, h, cs, interlaced);
 }
 
 static int avmcv710_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
@@ -202,7 +208,7 @@ static int avmcv710_enum_framesizes(struct file *file, void *fh,
 	if (fsize->index != 0)
 		return -EINVAL;
 
-	avmcv710_live_geometry(dev, &live_w, &live_h);
+	avmcv710_live_geometry(dev, &live_w, &live_h, NULL);
 	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	fsize->discrete.width = live_w;
 	fsize->discrete.height = live_h;
@@ -255,13 +261,13 @@ static int avmcv710_enum_frameintervals(struct file *file, void *fh,
 	struct avmcv710_device *dev = video_drvdata(file);
 	u32 live_w, live_h, native, half;
 	const u8 *table;
-	bool interlaced = false, rgb = false;
+	bool interlaced, rgb = false;
 	unsigned long flags;
 
 	if (fiv->pixel_format != V4L2_PIX_FMT_YUYV)
 		return -EINVAL;
 
-	avmcv710_live_geometry(dev, &live_w, &live_h);
+	avmcv710_live_geometry(dev, &live_w, &live_h, &interlaced);
 	if (fiv->width != live_w || fiv->height != live_h)
 		return -EINVAL;
 
@@ -269,10 +275,8 @@ static int avmcv710_enum_frameintervals(struct file *file, void *fh,
 	half = native / 2;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	if (dev->sig.valid) {
-		interlaced = dev->sig.interlaced;
+	if (dev->sig.valid)
 		rgb = dev->sig.rgb;
-	}
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	if (fiv->index == 0) {
@@ -332,19 +336,20 @@ static int avmcv710_log_status(struct file *file, void *fh)
 	struct avmcv710_signal sig;
 	unsigned long flags;
 	u32 live_w, live_h;
+	bool interlaced;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
 	sig = dev->sig;
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
-	avmcv710_live_geometry(dev, &live_w, &live_h);
+	avmcv710_live_geometry(dev, &live_w, &live_h, &interlaced);
 
 	dev_info(&dev->udev->dev, "=== avmcv710 status ===\n");
 	dev_info(&dev->udev->dev,
 		 "  Stream: %s, live=%ux%u%s, qfmt=%ux%u, fps=%u (native=%u)\n",
 		 READ_ONCE(dev->streaming) ? "ACTIVE" : "IDLE",
 		 live_w, live_h,
-		 READ_ONCE(p->active_interlaced) ? "i" : "p",
+		 interlaced ? "i" : "p",
 		 READ_ONCE(dev->qfmt_w), READ_ONCE(dev->qfmt_h),
 		 READ_ONCE(p->measured_fps), avmcv710_native_fps(dev));
 	dev_info(&dev->udev->dev,
@@ -371,7 +376,8 @@ static int avmcv710_log_status(struct file *file, void *fh)
 }
 
 /* Publish the source raster before notifying clients to renegotiate. */
-void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h)
+void avmcv710_source_change(struct avmcv710_device *dev,
+			   const struct avmcv710_mode *mode)
 {
 	static const struct v4l2_event ev = {
 		.type = V4L2_EVENT_SOURCE_CHANGE,
@@ -381,28 +387,18 @@ void avmcv710_source_change(struct avmcv710_device *dev, u32 w, u32 h)
 	bool changed;
 
 	spin_lock_irqsave(&dev->sig_lock, flags);
-	changed = dev->source_w != w || dev->source_h != h;
-	dev->source_w = w;
-	dev->source_h = h;
+	changed = dev->source_w != mode->w || dev->source_h != mode->h ||
+		  dev->source_interlaced != mode->interlaced;
+	dev->source_w = mode->w;
+	dev->source_h = mode->h;
+	dev->source_interlaced = mode->interlaced;
+	if (changed)
+		WRITE_ONCE(dev->parser.measured_fps, 0);
 	spin_unlock_irqrestore(&dev->sig_lock, flags);
 
 	if (changed)
 		v4l2_event_queue(&dev->vdev, &ev);
 	avmcv710_cvx8897_kick(dev);
-}
-
-static int avmcv710_subscribe_event(struct v4l2_fh *fh,
-			       const struct v4l2_event_subscription *sub)
-{
-	if (sub->type != V4L2_EVENT_SOURCE_CHANGE)
-		return -EINVAL;
-	return v4l2_event_subscribe(fh, sub, 0, NULL);
-}
-
-static int avmcv710_unsubscribe_event(struct v4l2_fh *fh,
-				 const struct v4l2_event_subscription *sub)
-{
-	return v4l2_event_unsubscribe(fh, sub);
 }
 
 static const struct v4l2_file_operations avmcv710_fops = {
@@ -445,8 +441,8 @@ static const struct v4l2_ioctl_ops avmcv710_ioctl_ops = {
 	.vidioc_streamon	= vb2_ioctl_streamon,
 	.vidioc_streamoff	= vb2_ioctl_streamoff,
 	.vidioc_log_status	= avmcv710_log_status,
-	.vidioc_subscribe_event	= avmcv710_subscribe_event,
-	.vidioc_unsubscribe_event = avmcv710_unsubscribe_event,
+	.vidioc_subscribe_event	= v4l2_src_change_event_subscribe,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 /* ------------------------------------------------------------------ */
@@ -585,6 +581,7 @@ err:
 		ret, i);
 	/* Symmetric with stop_streaming: no URBs may outlive this fail. */
 	WRITE_ONCE(dev->streaming, false);
+	avmcv710_cvx8897_stop(dev);
 	usb_kill_anchored_urbs(&dev->urb_anchor);
 	flush_workqueue(dev->wq);
 	/* A worker that had already passed its resubmit check can anchor a
@@ -642,7 +639,7 @@ void avmcv710_pipeline_stop(struct avmcv710_device *dev, bool is_video)
 	 * EP1 I2C transaction before we park the FPGA below.
 	 */
 	avmcv710_status_stop(dev);
-	cancel_work_sync(&dev->cvx_work);
+	avmcv710_cvx8897_stop(dev);
 
 	/*
 	 * Park the FPGA (stop it producing frames) and reset the FX3 DMA
@@ -737,7 +734,7 @@ int avmcv710_video_register(struct avmcv710_device *dev)
 	int ret;
 
 	/* Set the default before publishing either capture node. */
-	avmcv710_geom_pixfmt(&dev->fmt, 1920, 1080, 0xFF);
+	avmcv710_geom_pixfmt(&dev->fmt, 1920, 1080, 0xFF, false);
 	dev->source_w = dev->fmt.width;
 	dev->source_h = dev->fmt.height;
 
