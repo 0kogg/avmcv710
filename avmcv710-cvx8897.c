@@ -196,10 +196,10 @@ const u8 *avmcv710_cvx8897_half_rate(u32 w, u32 h, u32 fps, bool rgb, bool inter
  * 0 = leave the converter alone (runtime opt-out).  Writable at runtime via
  * /sys/module/avmcv710/parameters/cvx8897.
  */
-static int cvx8897 = 1;
+static int cvx8897;
 module_param(cvx8897, int, 0644);
 MODULE_PARM_DESC(cvx8897,
-	"CVX8897 frame-rate conversion: 1=on (default), 0=off");
+	"CVX8897 frame-rate conversion: 1=on, 0=off (default)");
 
 bool avmcv710_cvx8897_enabled(void)
 {
