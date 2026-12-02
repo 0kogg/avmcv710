@@ -6,7 +6,7 @@ capture, which is itself a trimmed capture of the official driver's real USB
 EP1 traffic.  This script re-checks the three claims that make the replay
 trustworthy, so a regenerated table can never silently drift:
 
-  1. our 871-command table is byte-for-byte identical to
+  1. our bootstrap table is byte-for-byte identical to
      `commanddata_cv710_fast.cpp` (the reference capture);
   2. every fast write appears, in order, in the full capture
      (`commanddata_cv710.cpp`), and the final I2C register state the two
