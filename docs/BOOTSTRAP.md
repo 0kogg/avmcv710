@@ -1,6 +1,6 @@
 # Reverse-Engineering the CV710 Bootstrap Sequence: Complete Protocol Analysis
 
-The bootstrap sequence (`avmcv710-bootstrap.h`) replays 871 EP1 commands (841 writes, 4495 payload bytes) to initialize the Cypress FX3 microcontroller, Analog Devices ADV7604 HDMI receiver, Lattice ECP3 FPGA, PCA9539 GPIO expander, and CVX8897 frame-rate converter.
+The bootstrap sequence (`avmcv710-bootstrap.h`) replays 714 EP1 commands (713 writes, 3828 payload bytes) to initialize the Cypress FX3 microcontroller, Analog Devices ADV7604 HDMI receiver, Lattice ECP3 FPGA, PCA9539 GPIO expander, and CVX8897 frame-rate converter.
 
 Through disassembly and static analysis of the vendor driver (`libC877Driver.dylib`, Mach-O 32-bit i386 with intact symbol table), **100% of the opcodes and commands in this sequence have been identified and mapped to their exact functions.**
 
@@ -30,44 +30,35 @@ The command structure dispatched in `Fx3Firmware::sendCommand`:
 
 ---
 
-## 2. The "Opaque Head": Atmel AT88SC CryptoMemory Authentication
+## 2. Atmel AT88SC CryptoMemory Authentication (Removed)
 
-The initial 127 commands contain high-entropy payload blocks that previously appeared to be an unknown configuration.
+The original vendor driver capture began (after the `0x0E` SPI read and PCA9539A reset pulse) with 157 commands (128 OUT + 29 IN using opcodes `0x05`–`0x09`) talking to an on-board **Atmel AT88SC CryptoMemory** chip (`CryptoCheck` / `GetCryptoSerialNumber`):
+- `0xB6`: `ReadConfigZone` (ATR, fuses, manufacturer code `AVER`, key/password attempt counters, cryptograms)
+- `0xB8`: `VerifyCrypto` (authenticate / activate encryption with key sets 0, 1, 2)
+- `0xBA`: `VerifyPassword` (password sets 0, 1, 2, 4)
+- `0xB4` / `0xB2`: `SelectUserZone` / `ReadUserZone` (zones 0–4)
 
-### Discovery & Identification:
-The vendor board contains an **Atmel AT88SC series CryptoAuthentication EEPROM chip** (e.g. AT88SC0204CA or AT88SA102S) connected to the FX3. This chip provides hardware copy protection: during initialization, the host verifies that the hardware is a genuine AVerMedia device before turning on the power rails and streaming logic.
-
-1. **Opcode `0x08` (Command #2):** Calls `Fx3Firmware::AT88PowerOn()`, asserting power to the crypto chip.
-2. **Commands `0x05`, `0x06`, `0x07`, `0x09` (Commands #9 to #126):**
-   - `0xB6`: AT88 `ReadConfigZone` / `ReadUserZone`
-   - `0xB8`: AT88 `VerifyPassword` / `Authenticate` challenge-response
-   - `0xBA`: AT88 `CalculateChecksum` / `SetCryptoSeed`
-3. **The 268-byte Payload:** Contains the cryptographic challenge, seed, and authentication vectors.
-4. **Driver Bypassing:** In `libC877Driver.dylib`, `Device::CryptoCheckSecureID` merely checks if the session authentication completed. Because the fast-start replay reproduces the exact challenge-response bytes from the recorded session, the on-board AT88 chip verifies the handshake and allows the device to operate.
+**Why it was removed:** On the AT88SC, each authentication challenge is derived from a secret key and the chip's current cryptogram, and the chip updates its cryptogram after every authentication. Replaying a recorded `0xB8` challenge against any chip (or even the same chip on a subsequent boot) fails authentication and decrements the non-volatile attempt counter (`FF → EE → CC → 88 → 00`). A single replay of the vendor capture issued 2 `0xB8` attempts on key set 0, 2 on key set 1, and 6 on key set 2, plus password attempts on sets 0, 1, 2, and 4 — permanently locking out the chip (`00`) and breaking compatibility with the official AVerMedia driver. The hardware does not require the AT88SC check to operate, so all `0x05`–`0x09` commands (and their paired `<N` reads) have been stripped from both `cv710userspace` and `avmcv710-bootstrap.h`.
 
 ---
 
-## 3. Seven Execution Phases of the Bootstrap
+## 3. Execution Phases of the Bootstrap
 
-The 871 commands break down into 7 distinct sequential phases:
+The 714 commands break down into 6 sequential phases:
 
 ```mermaid
 flowchart TD
-    P1["Phase 1: FX3 SPI Read (Cmd 0-1)"] --> P2["Phase 2: AT88 Crypto Auth (Cmd 2-126)"]
-    P2 --> P3["Phase 3: PCA9539 GPIO Power & Reset (0x74)"]
-    P3 --> P4["Phase 4: CVX8897 Converter Init (0x18 via Bus 1)"]
-    P4 --> P5["Phase 5: ADV7604 Receiver Map Setup (0x20)"]
-    P5 --> P6["Phase 6: EDID RAM Upload (0x36)"]
-    P6 --> P7["Phase 7: Lattice ECP3 FPGA Capture Init (0x10)"]
+    P1["Phase 1: FX3 SPI Read (0x0E)"] --> P3["Phase 2: PCA9539 GPIO Power & Reset (0x74)"]
+    P3 --> P4["Phase 3: CVX8897 Converter Init (0x18 via Bus 1)"]
+    P4 --> P5["Phase 4: ADV7604 Receiver Map Setup (0x20)"]
+    P5 --> P6["Phase 5: EDID RAM Upload (0x36)"]
+    P6 --> P7["Phase 6: Lattice ECP3 FPGA Capture Init (0x10)"]
 ```
 
-### Phase 1: FX3 SPI Flash Read (Commands 0–1)
+### Phase 1: FX3 SPI Flash Read
 - `0e 02 07 fe 02 00`: Reads 512 bytes of firmware descriptor / board configuration from FX3 external SPI flash.
 
-### Phase 2: AT88 Hardware Authentication Handshake (Commands 2–126)
-- Powers on the AT88 chip (`0x08`), sets PCA9539 GPIO power pins (`0x74`), runs mutual authentication handshake (`0xB8`), and clocks crypto calculations (`0x09 0x0a`).
-
-### Phase 3: PCA9539 GPIO Expander Configuration (Slave `0x74`)
+### Phase 2: PCA9539 GPIO Expander Configuration (Slave `0x74`)
 - Configures Port 0 as all outputs (`reg 0x06 = 0x00`) and Port 1 (`reg 0x07 = 0x09`).
 - Toggles pin states on Output Port 0 (`reg 0x02`):
   - Bit 0: Power rail 1 enable
@@ -76,12 +67,12 @@ flowchart TD
   - Bit 3: CVX8897 output enable
   - Bit 4: CVX8897 hardware reset pulse
 
-### Phase 4: CVX8897 Frame-Rate Converter Initial Setup (I2C Bus 1, Slave `0x18`)
+### Phase 3: CVX8897 Frame-Rate Converter Initial Setup (I2C Bus 1, Slave `0x18`)
 - Written using opcode `0x03` (`I2C Bus 1 Write`):
   - Programs `0x18` registers `0x03`, `0x04`, `0x05`, `0x06`, `0x0B`, `0x08`, `0x09`, `0x0C`, `0x15`, `0x18`, `0x0F`, `0x16`, `0x10`, `0x13`.
   - Sets default passthrough PLL clocks and bus interface parameters.
 
-### Phase 5: Analog Devices ADV7604 Receiver Initialization
+### Phase 4: Analog Devices ADV7604 Receiver Initialization
 - Total 613 I2C writes across the ADV7604 register maps:
   1. **Remap Sub-Maps (IO map `0x20`):**
      - `0xF4` = `0x80`: CP map -> slave `0x22` (`0x44` 8-bit)
@@ -106,12 +97,12 @@ flowchart TD
      - Programs clamp/gain controls (`0x3A`..`0x41`, `0xCF`)
      - Configures saturation/contrast (`0x8B`, `0x91`)
 
-### Phase 6: EDID Upload (Slave `0x36`)
+### Phase 5: EDID Upload (Slave `0x36`)
 - 8 writes of 32 bytes = 256 bytes total written to internal EDID RAM (`0x36`).
 - Identical to `avmu3_x64.sys` offset `0xd9fb0` and `libC877Driver.dylib` offset `0x4669c`.
 - Advertises 1080p60, 1080i60, 720p60, 576p50, 480p60, and PCM 2-channel 32/44.1/48 kHz audio.
 
-### Phase 7: Lattice ECP3 FPGA Capture Configuration (Slave `0x10`)
+### Phase 6: Lattice ECP3 FPGA Capture Configuration (Slave `0x10`)
 - Slave `0x10` registers:
   - `0x05 = 0x00`: Puts FPGA in idle mode during configuration.
   - `0x01`, `0x02`, `0x06`: Programs FIFO watermarks and DMA packet lengths.
