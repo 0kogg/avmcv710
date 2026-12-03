@@ -81,6 +81,7 @@ To remove a DKMS installation, close capture clients and run
 
 ## Project notes
 
+- **Official Windows driver compatibility notice:** Using third-party drivers carries a chance that your CV710 will stop working with the official AVerMedia driver on Windows. In particular, earlier versions of the bootstrap table replayed AT88SC CryptoMemory challenges that permanently decrement the chip's non-volatile authentication counters to `0x00`, irreversibly preventing the official Windows/macOS driver from recognizing the card. Current builds remove all AT88SC commands, though there is still a chance the official driver on Windows may stop working with the device. Use at your own risk.
 - The FPGA passes through the source raster. Resize output in OBS or another
   application. Clients that handle `V4L2_EVENT_SOURCE_CHANGE` can release and
   reallocate their buffers when the raster changes.
